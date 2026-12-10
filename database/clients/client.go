@@ -48,6 +48,7 @@ func DeleteClient(clientUuid string) error {
 		return err
 	}
 	deleted = true
+	reverseCapability.Delete(clientUuid)
 	if err := metricstore.ProcessPendingCleanupJobs(context.Background(), db); err != nil {
 		logger.Errorf("metricstore", "Client %s was deleted; metric cleanup remains queued: %v", clientUuid, err)
 	}
@@ -59,6 +60,21 @@ func DeleteClient(clientUuid string) error {
 		}
 	}
 	return tasks.ReloadReturnRouteSchedule()
+}
+
+var reverseCapability sync.Map
+
+func SetVLESSReverseCapability(uuid string, supported bool) {
+	if supported {
+		reverseCapability.Store(uuid, struct{}{})
+	} else {
+		reverseCapability.Delete(uuid)
+	}
+}
+
+func VLESSReverseSupported(uuid string) bool {
+	_, supported := reverseCapability.Load(uuid)
+	return supported
 }
 
 func deleteClient(db *gorm.DB, clientUuid string) (bool, error) {

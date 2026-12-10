@@ -2,8 +2,10 @@ package jsonrpc
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
+	"github.com/nuomiiiii/lite/database/clients"
 	"github.com/nuomiiiii/lite/nodemgt/store"
 	"github.com/nuomiiiii/lite/pkg/rpc"
 )
@@ -24,6 +26,8 @@ func nodemgtChainUpsert(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc
 	var p struct {
 		ID                string   `json:"id"`
 		Name              string   `json:"name"`
+		Mode              string   `json:"mode"`
+		HomeNodeUUID      string   `json:"home_node_uuid"`
 		Strategy          string   `json:"strategy"`
 		BackupDirect      *bool    `json:"backup_direct"`
 		FallbackDirect    *bool    `json:"fallback_direct"`
@@ -40,9 +44,29 @@ func nodemgtChainUpsert(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc
 		landings = []string{p.LandingInboundID}
 	}
 	st := nodemgtST()
+	if p.Mode == "" && p.ID != "" {
+		if existing, err := st.GetChainView(p.ID); err == nil {
+			p.Mode = existing.Mode
+		}
+	}
+	if p.Mode == "reverse" && (p.Enabled == nil || *p.Enabled) && len(p.SourceInboundIDs) == 1 {
+		source, err := st.GetInbound(strings.TrimSpace(p.SourceInboundIDs[0]))
+		if err != nil {
+			return nil, nodemgtErr(err)
+		}
+		home := strings.TrimSpace(p.HomeNodeUUID)
+		if home == "" || source.NodeUUID == home {
+			return nil, nodemgtErr(fmt.Errorf("%w: chain_reverse_endpoints", store.ErrInvalid))
+		}
+		if !clients.VLESSReverseSupported(source.NodeUUID) || !clients.VLESSReverseSupported(home) {
+			return nil, nodemgtErr(fmt.Errorf("%w: chain_reverse_agent_required", store.ErrInvalid))
+		}
+	}
 	view, nodes, err := st.UpsertChain(store.ChainUpsert{
 		ID:                p.ID,
 		Name:              p.Name,
+		Mode:              p.Mode,
+		HomeNodeUUID:      p.HomeNodeUUID,
 		Strategy:          p.Strategy,
 		BackupDirect:      p.BackupDirect,
 		FallbackDirect:    p.FallbackDirect,

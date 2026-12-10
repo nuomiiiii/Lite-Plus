@@ -304,16 +304,24 @@ func (s *Store) NodeSnapshot(nodeUUID string) (map[string]any, error) {
 	for i := range inbounds {
 		inbounds[i].SettingsJSON = inboundcfg.NormalizeSniffSettingsJSON(inbounds[i].SettingsJSON)
 	}
-	return map[string]any{
+	reverse, guards, err := s.reverseSnapshot(nodeUUID)
+	if err != nil {
+		return nil, err
+	}
+	snapshot := map[string]any{
 		"node_uuid":       nodeUUID,
 		"acked_usage_ops": ackedUsageOps,
 		"inbounds":        inbounds,
 		"outbounds":       outbounds,
-		"routes":          routes,
+		"routes":          append(guards, routes...),
 		"users":           snapUsers,
 		"certs":           certs,
 		"dial_stack":      s.NodeDialStack(nodeUUID),
-	}, nil
+	}
+	if len(reverse) > 0 {
+		snapshot["reverse_forwards"] = reverse
+	}
+	return snapshot, nil
 }
 
 func assignedPlan(s *Store, userID string) (*models.Plan, bool) {
