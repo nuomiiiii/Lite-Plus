@@ -111,9 +111,6 @@ func normalizeXrayDoH(endpoints []string) ([]string, error) {
 			parsed.Hostname() == "" || parsed.User != nil || parsed.Fragment != "" {
 			return nil, fmt.Errorf("%w: node_xray_doh_invalid", ErrInvalid)
 		}
-		// Query from the Agent node itself to avoid routing the resolver back
-		// through the egress that is waiting for the lookup.
-		parsed.Scheme = "https+local"
 		result = append(result, parsed.String())
 	}
 	return result, nil

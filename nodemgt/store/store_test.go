@@ -1082,7 +1082,7 @@ func TestDeleteCertRejectsInboundReference(t *testing.T) {
 func TestNodeDialStackPersistsInSnapshot(t *testing.T) {
 	st := testDB(t)
 	require.Equal(t, DialStackDual, st.NodeDialStack("n1"))
-	doh := []string{"https://223.5.5.5/dns-query", "https+local://[2606:4700:4700::1111]/dns-query"}
+	doh := []string{"https://dns.alidns.com/dns-query", "https+local://[2606:4700:4700::1111]/dns-query"}
 	row, err := st.UpsertNodeProfile("n1", "prefer_ipv6", &doh)
 	require.NoError(t, err)
 	require.Equal(t, DialStackPreferIPv6, row.DialStack)
@@ -1090,7 +1090,7 @@ func TestNodeDialStackPersistsInSnapshot(t *testing.T) {
 	snap, err := st.NodeSnapshot("n1")
 	require.NoError(t, err)
 	require.Equal(t, DialStackPreferIPv6, snap["dial_stack"])
-	require.Equal(t, []string{"https+local://223.5.5.5/dns-query", "https+local://[2606:4700:4700::1111]/dns-query"}, snap["xray_doh"])
+	require.Equal(t, doh, snap["xray_doh"])
 	row, err = st.UpsertNodeProfile("n1", "ipv4", nil)
 	require.NoError(t, err)
 	require.Len(t, row.XrayDoH, 2)
