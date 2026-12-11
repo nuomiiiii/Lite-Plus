@@ -76,7 +76,7 @@ func TestProbeOutboundLifecycleAndSpoofProtection(t *testing.T) {
 	}
 }
 
-func TestReverseProbeRequiresObservedIPv4(t *testing.T) {
+func TestReverseProbeRequiresObservedPublicIP(t *testing.T) {
 	prevOnline, prevDispatch := probeIsAgentOnline, probeDispatchEvent
 	t.Cleanup(func() { probeIsAgentOnline, probeDispatchEvent = prevOnline, prevDispatch })
 	probeIsAgentOnline = func(node string) bool { return node == "portal" }
@@ -85,6 +85,8 @@ func TestReverseProbeRequiresObservedIPv4(t *testing.T) {
 		ok bool
 	}{
 		{ip: "203.0.113.5", ok: true},
+		{ip: "2001:db8::5", ok: true},
+		{ip: "fe80::5"},
 		{ip: ""},
 		{ip: "192.168.0.1"},
 	} {

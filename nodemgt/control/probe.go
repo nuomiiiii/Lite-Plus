@@ -97,9 +97,9 @@ func CompleteProbe(nodeUUID, opID, status, errMsg string, latencyMS int64, statu
 	validIP := ""
 	if okStatus && w.requireExitIP {
 		ip, err := netip.ParseAddr(exitIP)
-		if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsPrivate() || statusCode != 200 {
+		if err != nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.Zone() != "" || ip.Is4In6() || statusCode != 200 {
 			okStatus = false
-			trimmedErr = "reverse probe did not return a public IPv4 address"
+			trimmedErr = "reverse probe did not return a public IP address"
 		} else {
 			validIP = ip.String()
 		}

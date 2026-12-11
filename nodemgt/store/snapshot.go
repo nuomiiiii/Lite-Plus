@@ -316,7 +316,13 @@ func (s *Store) NodeSnapshot(nodeUUID string) (map[string]any, error) {
 		"routes":          append(guards, routes...),
 		"users":           snapUsers,
 		"certs":           certs,
-		"dial_stack":      s.NodeDialStack(nodeUUID),
+		"dial_stack":      DialStackDual,
+	}
+	if profile, err := s.GetNodeProfile(nodeUUID); err == nil {
+		snapshot["dial_stack"] = NormalizeDialStack(profile.DialStack)
+		if len(profile.XrayDoH) > 0 {
+			snapshot["xray_doh"] = profile.XrayDoH
+		}
 	}
 	if len(reverse) > 0 {
 		snapshot["reverse_forwards"] = reverse

@@ -101,3 +101,18 @@ func TestReverseForwardSnapshotsAndLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, after.Enabled)
 }
+
+func TestReverseDialUsesSourcePublicIPv6AndPort(t *testing.T) {
+	st := testDB(t)
+	inbound := testInbound("portal-v6", "IPv6 entry", "vless", "2001:db8::8", 8443)
+	inbound.SettingsJSON = `{"stack":"ipv6","share_strategy":"other","public_host":"[2001:db8::8]","public_port":443,"transport":"tcp","security":"reality","reality_public_key":"fixture","reality_server_names":"example.com"}`
+	dial, err := st.reverseDial(*inbound)
+	require.NoError(t, err)
+	require.Equal(t, "2001:db8::8", dial.Address)
+	require.Equal(t, 443, dial.Port)
+
+	invalid := *inbound
+	invalid.SettingsJSON = `{"stack":"ipv4","share_strategy":"other","public_host":"2001:db8::8","transport":"tcp","security":"reality","reality_public_key":"fixture","reality_server_names":"example.com"}`
+	_, err = st.reverseDial(invalid)
+	require.ErrorIs(t, err, ErrInvalid)
+}

@@ -368,6 +368,7 @@ func (Setting) TableName() string { return "nodemgt_settings" }
 type NodeProfile struct {
 	NodeUUID  string    `json:"node_uuid" gorm:"type:varchar(36);primaryKey"`
 	DialStack string    `json:"dial_stack" gorm:"type:varchar(32);not null;default:'dual'"`
+	XrayDoH   []string  `json:"xray_doh,omitempty" gorm:"column:xray_doh;serializer:json;type:text"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
 

@@ -139,24 +139,31 @@ func (s *Store) reverseDial(source models.Inbound) (v2.ReverseForward, error) {
 	cfg := inboundcfg.Parse(source.SettingsJSON)
 	if source.Core != models.CoreXray || source.Protocol != "vless" ||
 		(cfg.Transport != "" && cfg.Transport != "tcp" && cfg.Transport != "raw") ||
-		cfg.Security != "reality" || strings.EqualFold(strings.TrimSpace(cfg.Stack), "ipv6") ||
-		cfg.RealityPublicKey == "" || inboundcfg.ShareSNI(cfg) == "" {
+		cfg.Security != "reality" || cfg.RealityPublicKey == "" || inboundcfg.ShareSNI(cfg) == "" {
 		return v2.ReverseForward{}, fmt.Errorf("%w: chain_reverse_requires_reality", ErrInvalid)
 	}
 	address, port, _ := s.landingDial(&source, cfg)
-	ip, err := netip.ParseAddr(address)
-	if err != nil || !ip.Is4() {
-		address, _ = s.nodeIPs(source.NodeUUID)
-		ip, err = netip.ParseAddr(address)
+	ip, _ := netip.ParseAddr(address)
+	stack := strings.ToLower(strings.TrimSpace(cfg.Stack))
+	share := inboundcfg.NormalizeShareStrategy(cfg.ShareStrategy)
+	if !ip.IsValid() || share == "node" || (share == "none" && strings.TrimSpace(cfg.PublicHost) == "") {
+		v4, v6 := s.nodeIPs(source.NodeUUID)
+		// Preserve IPv4 as the default for existing dual-stack inbounds.
+		for _, fallback := range []string{v4, v6} {
+			candidate, _ := netip.ParseAddr(fallback)
+			if validReverseCallbackIP(candidate, stack) {
+				ip = candidate
+				break
+			}
+		}
 	}
 	if cfg.PublicPort > 0 {
 		port = cfg.PublicPort
 	} else if port == 0 {
 		port = source.Port
 	}
-	if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsPrivate() ||
-		netip.MustParsePrefix("100.64.0.0/10").Contains(ip) || port <= 0 || port > 65535 {
-		return v2.ReverseForward{}, fmt.Errorf("%w: chain_reverse_requires_ipv4", ErrInvalid)
+	if !validReverseCallbackIP(ip, stack) || port <= 0 || port > 65535 {
+		return v2.ReverseForward{}, fmt.Errorf("%w: chain_reverse_requires_public_ip", ErrInvalid)
 	}
 	fp := cfg.Fingerprint
 	if fp == "" {
@@ -167,6 +174,16 @@ func (s *Store) reverseDial(source models.Inbound) (v2.ReverseForward, error) {
 		Address: ip.String(), Port: port, Flow: cfg.Flow, PublicKey: cfg.RealityPublicKey,
 		SNI: inboundcfg.ShareSNI(cfg), ShortID: strings.TrimSpace(shortID), Fingerprint: fp,
 	}, nil
+}
+
+func validReverseCallbackIP(ip netip.Addr, stack string) bool {
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.Zone() != "" || ip.Is4In6() {
+		return false
+	}
+	if ip.Is4() {
+		return stack != "ipv6" && !netip.MustParsePrefix("100.64.0.0/10").Contains(ip)
+	}
+	return stack != "ipv4" && netip.MustParsePrefix("2000::/3").Contains(ip)
 }
 
 func (s *Store) reverseSnapshot(nodeUUID string) ([]v2.ReverseForward, []models.Route, error) {
