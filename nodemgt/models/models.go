@@ -79,21 +79,30 @@ type Route struct {
 func (Route) TableName() string { return "nodemgt_routes" }
 
 type ForwardChain struct {
-	ID             string    `json:"id" gorm:"type:varchar(36);primaryKey"`
-	Name           string    `json:"name" gorm:"type:varchar(100);not null"`
-	Mode           string    `json:"mode,omitempty" gorm:"type:varchar(16);not null;default:'forward'"`
-	HomeNodeUUID   string    `json:"home_node_uuid,omitempty" gorm:"type:varchar(36);index"`
-	ReverseSecret  string    `json:"-" gorm:"type:text"`
-	Strategy       string    `json:"strategy" gorm:"type:varchar(16);not null;default:'none'"`
-	BackupDirect   bool      `json:"backup_direct" gorm:"not null;default:false"`
-	FallbackDirect bool      `json:"fallback_direct" gorm:"not null;default:false"`
-	Enabled        bool      `json:"enabled" gorm:"not null;default:true"`
-	Revision       uint64    `json:"revision" gorm:"not null;default:0"`
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	ID             string              `json:"id" gorm:"type:varchar(36);primaryKey"`
+	Name           string              `json:"name" gorm:"type:varchar(100);not null"`
+	Mode           string              `json:"mode,omitempty" gorm:"type:varchar(16);not null;default:'forward'"`
+	HomeNodeUUID   string              `json:"home_node_uuid,omitempty" gorm:"type:varchar(36);index"`
+	ReverseSecret  string              `json:"-" gorm:"type:text"`
+	ReverseProbe   *ReverseProbeResult `json:"reverse_probe,omitempty" gorm:"embedded;embeddedPrefix:reverse_probe_"`
+	Strategy       string              `json:"strategy" gorm:"type:varchar(16);not null;default:'none'"`
+	BackupDirect   bool                `json:"backup_direct" gorm:"not null;default:false"`
+	FallbackDirect bool                `json:"fallback_direct" gorm:"not null;default:false"`
+	Enabled        bool                `json:"enabled" gorm:"not null;default:true"`
+	Revision       uint64              `json:"revision" gorm:"not null;default:0"`
+	CreatedAt      time.Time           `json:"created_at"`
+	UpdatedAt      time.Time           `json:"updated_at"`
 }
 
 func (ForwardChain) TableName() string { return "nodemgt_forward_chains" }
+
+type ReverseProbeResult struct {
+	OK        bool      `json:"ok"`
+	ExitIP    string    `json:"exit_ip,omitempty" gorm:"type:varchar(45)"`
+	Error     string    `json:"error,omitempty" gorm:"type:text"`
+	LatencyMS int64     `json:"latency_ms,omitempty"`
+	CheckedAt time.Time `json:"checked_at"`
+}
 
 type ForwardLanding struct {
 	ID               string    `json:"id" gorm:"type:varchar(36);primaryKey"`

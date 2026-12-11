@@ -88,6 +88,7 @@ func (s *Store) upsertReverseChain(in ChainUpsert) (*ChainView, []string, error)
 			}
 		}
 		row.HomeNodeUUID = home
+		row.ReverseProbe = nil
 		row.Name = strings.TrimSpace(in.Name)
 		if row.Name == "" {
 			row.Name = source.Name
@@ -113,6 +114,25 @@ func (s *Store) upsertReverseChain(in ChainUpsert) (*ChainView, []string, error)
 	}
 	view, err := s.GetChainView(id)
 	return view, uniqueIDs(affected), err
+}
+
+// SaveReverseProbe records the latest completed check without modifying the
+// configuration timestamp. Checks on superseded configurations are discarded.
+func (s *Store) SaveReverseProbe(chain *ChainView, source *models.Inbound, probe models.ReverseProbeResult) (bool, error) {
+	currentSource := s.db.Model(&models.Inbound{}).Select("id").
+		Where("id = ? AND updated_at = ?", source.ID, source.UpdatedAt)
+	res := s.db.Model(&models.ForwardChain{}).
+		Where("id = ? AND mode = ? AND enabled = ? AND updated_at = ?", chain.ID, chainModeReverse, true, chain.UpdatedAt).
+		Where("EXISTS (?)", currentSource).
+		Where("reverse_probe_checked_at IS NULL OR reverse_probe_checked_at <= ?", probe.CheckedAt).
+		UpdateColumns(map[string]any{
+			"reverse_probe_ok":         probe.OK,
+			"reverse_probe_exit_ip":    probe.ExitIP,
+			"reverse_probe_error":      probe.Error,
+			"reverse_probe_latency_ms": probe.LatencyMS,
+			"reverse_probe_checked_at": probe.CheckedAt,
+		})
+	return res.RowsAffected > 0, res.Error
 }
 
 func (s *Store) reverseDial(source models.Inbound) (v2.ReverseForward, error) {

@@ -1,6 +1,9 @@
 package v2
 
-const CapabilityVLESSReverse = "vless_reverse"
+const (
+	CapabilityVLESSReverse = "vless_reverse"
+	ProbeVLESSReverse      = "testReverse"
+)
 
 // ReverseForward describes one side of a managed VLESS reverse tunnel.
 // An inbound ID identifies the public side. The home side receives dial settings.

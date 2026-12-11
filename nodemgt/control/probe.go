@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -24,11 +25,13 @@ type OutboundProbeResult struct {
 	LatencyMS  int64  `json:"latency_ms"`
 	StatusCode int    `json:"status_code,omitempty"`
 	Error      string `json:"error,omitempty"`
+	ExitIP     string `json:"exit_ip,omitempty"`
 }
 
 type probeWaiter struct {
-	nodeUUID string
-	ch       chan OutboundProbeResult
+	nodeUUID      string
+	requireExitIP bool
+	ch            chan OutboundProbeResult
 }
 
 var (
@@ -45,10 +48,11 @@ func newProbeOperationID() string {
 	return "probe-" + hex.EncodeToString(raw[:])
 }
 
-func registerProbeWaiter(opID, nodeUUID string) *probeWaiter {
+func registerProbeWaiter(opID, nodeUUID string, requireExitIP bool) *probeWaiter {
 	w := &probeWaiter{
-		nodeUUID: strings.TrimSpace(nodeUUID),
-		ch:       make(chan OutboundProbeResult, 1),
+		nodeUUID:      strings.TrimSpace(nodeUUID),
+		requireExitIP: requireExitIP,
+		ch:            make(chan OutboundProbeResult, 1),
 	}
 	probeMu.Lock()
 	probeWaiters[opID] = w
@@ -65,7 +69,7 @@ func unregisterProbeWaiter(opID string) {
 // CompleteProbe delivers an ephemeral connectivity probe result from an Agent
 // to the waiting RPC goroutine. Returns handled=false if opID is not an active
 // probe (so normal DB-backed control commands continue to HandleResult).
-func CompleteProbe(nodeUUID, opID, status, errMsg string, latencyMS int64, statusCode int) (bool, error) {
+func CompleteProbe(nodeUUID, opID, status, errMsg string, latencyMS int64, statusCode int, exitIP string) (bool, error) {
 	opID = strings.TrimSpace(opID)
 	if opID == "" {
 		return false, nil
@@ -90,11 +94,22 @@ func CompleteProbe(nodeUUID, opID, status, errMsg string, latencyMS int64, statu
 		okStatus = false
 		trimmedErr = "agent does not support connectivity probe"
 	}
+	validIP := ""
+	if okStatus && w.requireExitIP {
+		ip, err := netip.ParseAddr(exitIP)
+		if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsPrivate() || statusCode != 200 {
+			okStatus = false
+			trimmedErr = "reverse probe did not return a public IPv4 address"
+		} else {
+			validIP = ip.String()
+		}
+	}
 	res := OutboundProbeResult{
 		OK:         okStatus,
 		LatencyMS:  latencyMS,
 		StatusCode: statusCode,
 		Error:      trimmedErr,
+		ExitIP:     validIP,
 	}
 	select {
 	case w.ch <- res:
@@ -112,6 +127,18 @@ func ProbeOutbound(ctx context.Context, nodeUUID, core, tag string, timeout time
 	if nodeUUID == "" || tag == "" {
 		return OutboundProbeResult{OK: false, Error: "invalid outbound probe target"}
 	}
+	return dispatchProbe(ctx, nodeUUID, "testOutbound", map[string]any{"core": core, "tag": tag}, timeout)
+}
+
+// ProbeReverse sends an IPv4 egress check through the portal's reverse tunnel.
+func ProbeReverse(ctx context.Context, nodeUUID, chainID, revision string, timeout time.Duration) OutboundProbeResult {
+	return dispatchProbe(ctx, nodeUUID, v2.ProbeVLESSReverse, map[string]any{
+		"chain_id": chainID,
+		"revision": revision,
+	}, timeout)
+}
+
+func dispatchProbe(ctx context.Context, nodeUUID, kind string, payload map[string]any, timeout time.Duration) OutboundProbeResult {
 	if !probeIsAgentOnline(nodeUUID) {
 		return OutboundProbeResult{OK: false, Error: "node offline"}
 	}
@@ -130,17 +157,14 @@ func ProbeOutbound(ctx context.Context, nodeUUID, core, tag string, timeout time
 	}
 
 	opID := newProbeOperationID()
-	waiter := registerProbeWaiter(opID, nodeUUID)
+	waiter := registerProbeWaiter(opID, nodeUUID, kind == v2.ProbeVLESSReverse)
 	defer unregisterProbeWaiter(opID)
 
+	payload["timeout_ms"] = int(agentTimeout.Milliseconds())
 	queued := probeDispatchEvent(nodeUUID, v2.MethodNodemgtProbe, map[string]any{
 		"operation_id": opID,
-		"kind":         "testOutbound",
-		"payload": map[string]any{
-			"core":       core,
-			"tag":        tag,
-			"timeout_ms": int(agentTimeout.Milliseconds()),
-		},
+		"kind":         kind,
+		"payload":      payload,
 	})
 	if !queued {
 		return OutboundProbeResult{OK: false, Error: "node offline"}

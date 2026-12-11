@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/nuomiiiii/lite/nodemgt/models"
 	"github.com/nuomiiiii/lite/nodemgt/secretcrypt"
@@ -22,6 +23,25 @@ func TestReverseForwardSnapshotsAndLifecycle(t *testing.T) {
 	require.Len(t, row.Sources, 1)
 	require.Empty(t, row.Landings)
 	require.Contains(t, row.ReverseSecret, secretcrypt.Prefix)
+	require.Nil(t, row.ReverseProbe)
+	storedSource, err := st.GetInbound(source.ID)
+	require.NoError(t, err)
+	probe := models.ReverseProbeResult{OK: true, ExitIP: "203.0.113.5", LatencyMS: 43, CheckedAt: now()}
+	saved, err := st.SaveReverseProbe(row, storedSource, probe)
+	require.NoError(t, err)
+	require.True(t, saved)
+	later, err := st.GetChainView(row.ID)
+	require.NoError(t, err)
+	require.Equal(t, row.UpdatedAt, later.UpdatedAt)
+	require.Equal(t, &probe, later.ReverseProbe)
+	rows, err := st.ListChainViews("home")
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, &probe, rows[0].ReverseProbe)
+	stale := models.ReverseProbeResult{Error: "offline", CheckedAt: probe.CheckedAt.Add(-time.Second)}
+	saved, err = st.SaveReverseProbe(row, storedSource, stale)
+	require.NoError(t, err)
+	require.False(t, saved)
 	detail, err := json.Marshal(row)
 	require.NoError(t, err)
 	require.NotContains(t, string(detail), row.ReverseSecret)
@@ -42,8 +62,18 @@ func TestReverseForwardSnapshotsAndLifecycle(t *testing.T) {
 	require.Equal(t, "block", routeRuleOutboundID(portal["routes"].([]models.Route)[0].RuleJSON))
 
 	in.ID, in.HomeNodeUUID = row.ID, "new-home"
-	_, nodes, err = st.UpsertChain(in)
+	updated, nodes, err := st.UpsertChain(in)
 	require.NoError(t, err)
+	require.Nil(t, updated.ReverseProbe)
+	probe.CheckedAt = now()
+	saved, err = st.SaveReverseProbe(row, storedSource, probe)
+	require.NoError(t, err)
+	require.False(t, saved)
+	storedSource.Name = "Changed ingress"
+	require.NoError(t, st.UpsertInbound(storedSource))
+	saved, err = st.SaveReverseProbe(updated, source, probe)
+	require.NoError(t, err)
+	require.False(t, saved)
 	require.ElementsMatch(t, []string{"portal", "home", "new-home"}, nodes)
 	home, err = st.NodeSnapshot("home")
 	require.NoError(t, err)

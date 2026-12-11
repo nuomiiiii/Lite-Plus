@@ -108,7 +108,7 @@ func (s *Store) ListChainViews(nodeUUID string) ([]ChainView, error) {
 			inboundIDs = append(inboundIDs, id)
 		}
 		var inboundRows []models.Inbound
-		if err := s.db.Select("id, name, node_uuid, protocol, port").Where("id IN ?", inboundIDs).Find(&inboundRows).Error; err != nil {
+		if err := s.db.Select("id, name, node_uuid, protocol, port, updated_at").Where("id IN ?", inboundIDs).Find(&inboundRows).Error; err != nil {
 			return nil, err
 		}
 		for _, in := range inboundRows {
@@ -573,6 +573,14 @@ func assembleChainView(row models.ForwardChain, landings []models.ForwardLanding
 			view.SourceNames = append(view.SourceNames, hop.SourceName)
 		}
 	}
+	if probe := row.ReverseProbe; probe != nil {
+		if row.Mode != chainModeReverse || !row.Enabled || len(links) != 1 {
+			view.ReverseProbe = nil
+		} else if source, ok := inboundByID[links[0].SourceInboundID]; !ok ||
+			probe.CheckedAt.IsZero() || probe.CheckedAt.Before(row.UpdatedAt) || probe.CheckedAt.Before(source.UpdatedAt) {
+			view.ReverseProbe = nil
+		}
+	}
 	view.Strategy, view.BackupDirect, view.FallbackDirect = interpretChainHA(view.Strategy, view.BackupDirect, view.FallbackDirect, len(view.Landings))
 	return view
 }
@@ -604,7 +612,7 @@ func (s *Store) chainView(row models.ForwardChain) (ChainView, error) {
 			ids = append(ids, id)
 		}
 		var inboundRows []models.Inbound
-		if err := s.db.Select("id, name, node_uuid, protocol, port").Where("id IN ?", ids).Find(&inboundRows).Error; err != nil {
+		if err := s.db.Select("id, name, node_uuid, protocol, port, updated_at").Where("id IN ?", ids).Find(&inboundRows).Error; err != nil {
 			return ChainView{}, err
 		}
 		for _, in := range inboundRows {
