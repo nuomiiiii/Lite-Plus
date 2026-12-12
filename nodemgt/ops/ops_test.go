@@ -3,6 +3,7 @@ package ops
 import (
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -326,6 +327,35 @@ func TestSyncDueTrafficResetsRollsBackWhenOutboxInsertFails(t *testing.T) {
 	require.Len(t, pending2, 1)
 	require.Equal(t, "syncQuota", pending1[0].Kind)
 	require.Equal(t, "syncQuota", pending2[0].Kind)
+}
+
+func TestResetUserTrafficZeroesUsedKeepsQuotaAndNotifiesNodes(t *testing.T) {
+	svc := testSvc(t)
+	user := &models.NodeUser{
+		NodeUUID: "n1", Username: "reset-one", QuotaBytes: 800, UsedBytes: 500,
+		TrafficResetDay: 15, TrafficResetCycle: "2026-12-15",
+	}
+	require.NoError(t, svc.Store.UpsertUser(user))
+	require.NoError(t, svc.ResetUserTraffic(user.ID))
+	got, err := svc.Store.GetUser(user.ID)
+	require.NoError(t, err)
+	require.Equal(t, int64(0), got.UsedBytes)
+	require.Equal(t, int64(800), got.QuotaBytes)
+	require.Equal(t, 15, got.TrafficResetDay)
+	require.Equal(t, "2026-12-15", got.TrafficResetCycle)
+	pending, err := svc.Store.PendingCommands("n1")
+	require.NoError(t, err)
+	require.Len(t, pending, 1)
+	require.Equal(t, "syncQuota", pending[0].Kind)
+	require.True(t, strings.HasPrefix(pending[0].OperationID, "traffic-reset:"))
+	require.LessOrEqual(t, len(pending[0].OperationID), 64)
+
+	relay := &models.NodeUser{NodeUUID: "n1", Username: "hop", Kind: models.UserKindRelay, UsedBytes: 40, QuotaBytes: 100}
+	require.NoError(t, svc.Store.UpsertUser(relay))
+	require.Error(t, svc.ResetUserTraffic(relay.ID))
+	kept, err := svc.Store.GetUser(relay.ID)
+	require.NoError(t, err)
+	require.Equal(t, int64(40), kept.UsedBytes)
 }
 
 func TestRecordUsageResetEnqueuesQuotaSync(t *testing.T) {

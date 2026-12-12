@@ -218,6 +218,30 @@ func TestApplyDefaultsToNewClientTargetsAssignedTasksOnly(t *testing.T) {
 	assert.Zero(t, count)
 }
 
+func TestApplyDefaultsToNewClientKeepsIncludeTrafficOff(t *testing.T) {
+	db := setupNotificationDefaultsTestDB(t, "notification-default-traffic-off")
+	require.NoError(t, db.Create(&models.Client{
+		UUID: "client-new", Token: "token-new", Name: "New Server",
+	}).Error)
+	require.NoError(t, SetTrafficReportDefaultConfig(TrafficReportDefaultConfig{
+		Enabled: true, Daily: true, Weekly: false, Monthly: true,
+		IncludeTraffic: false, IncludeBilling: true,
+	}))
+
+	applied, err := applyDefaultsToNewClient(db, "client-new")
+	require.NoError(t, err)
+	assert.True(t, applied)
+
+	var trafficReport models.TrafficReportNotification
+	require.NoError(t, db.Where("client = ?", "client-new").First(&trafficReport).Error)
+	assert.True(t, trafficReport.Enable)
+	assert.True(t, trafficReport.Daily)
+	assert.False(t, trafficReport.Weekly)
+	assert.True(t, trafficReport.Monthly)
+	assert.False(t, trafficReport.IncludeTraffic)
+	assert.True(t, trafficReport.IncludeBilling)
+}
+
 func TestApplyPingLossDefaultsToTaskClientsCreatesMissingRulesOnly(t *testing.T) {
 	db := setupNotificationDefaultsTestDB(t, "notification-default-ping-task")
 	task := models.PingTask{

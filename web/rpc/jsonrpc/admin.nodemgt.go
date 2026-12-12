@@ -54,6 +54,7 @@ func init() {
 	reg("nodemgt.user.delete", nodemgtUserDelete, "Delete a node user")
 	reg("nodemgt.user.setStatus", nodemgtUserSetStatus, "Enable, disable, or expire a node user")
 	reg("nodemgt.user.clearIPs", nodemgtUserClearIPs, "Clear recorded client IPs for a node user")
+	reg("nodemgt.user.resetTraffic", nodemgtUserResetTraffic, "Reset one node user's used traffic to zero")
 	reg("nodemgt.credential.issue", nodemgtCredentialIssue, "Issue node-user credentials")
 	reg("nodemgt.credential.rotate", nodemgtCredentialRotate, "Rotate node-user credentials")
 	reg("nodemgt.credential.revoke", nodemgtCredentialRevoke, "Revoke node-user credentials")
@@ -1420,6 +1421,32 @@ func nodemgtUserClearIPs(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rp
 	}
 	_ = nodemgtAudit(ctx, st, "nodemgt.user.clearIPs", p.ID, nodemgtUserLabel(st, p.ID))
 	return map[string]any{"ok": true}, nil
+}
+
+func nodemgtUserResetTraffic(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	var p struct {
+		ID string `json:"id"`
+	}
+	if err := req.BindParams(&p); err != nil {
+		return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
+	}
+	if strings.TrimSpace(p.ID) == "" {
+		return nil, rpc.MakeError(rpc.InvalidParams, "id is required", nil)
+	}
+	st := nodemgtST()
+	user, err := st.GetUser(p.ID)
+	if err != nil {
+		return nil, nodemgtErr(err)
+	}
+	if err := nodemgtOps().ResetUserTraffic(user.ID); err != nil {
+		return nil, nodemgtErr(err)
+	}
+	updated, err := st.GetUser(user.ID)
+	if err != nil {
+		return nil, nodemgtErr(err)
+	}
+	_ = nodemgtAudit(ctx, st, "nodemgt.user.resetTraffic", updated.ID, updated.Username)
+	return updated, nil
 }
 
 func nodemgtUserDelete(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {

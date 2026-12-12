@@ -7,7 +7,7 @@
 
 **Lite-Plus** 是从 [Lite](https://github.com/nuomiiiii/Lite) 独立出来的自托管监控与节点管理面板。服务端提供 Web 后台，配套 [Lite-Plus-agent](https://github.com/nuomiiiii/Lite-Plus-agent) 采集节点状态、探测延迟和回程线路；管理员授权后可远程终端、管文件、跑任务。在此之上，Lite-Plus 还管节点上的入站 / 出站 / 路由 / 用户 / 订阅，以及主机入站防火墙。
 
-**当前正式版：Lite-Plus [`0.2.2`](https://github.com/nuomiiiii/Lite-Plus/releases/tag/0.2.2) · 配套 Agent [`0.2.2.1`](https://github.com/nuomiiiii/Lite-Plus-agent/releases/tag/0.2.2.1) · 默认主题 [`1.3.1`](https://github.com/nuomiiiii/Lite-theme/releases/tag/v1.3.1)**
+**当前正式版：Lite-Plus [`0.2.3`](https://github.com/nuomiiiii/Lite-Plus/releases/tag/0.2.3) · 配套 Agent [`0.2.2.3`](https://github.com/nuomiiiii/Lite-Plus-agent/releases/tag/0.2.2.3) · 默认主题 [`1.3.1`](https://github.com/nuomiiiii/Lite-theme/releases/tag/v1.3.1)**
 
 [使用手册](https://nuomiiiii.github.io/Lite-document/) · [快速开始](#快速开始) · [功能概览](#功能概览) · [从 Lite 升级](#从-lite-升级) · [Agent](#agent-与远程管理) · [更新日志](https://github.com/nuomiiiii/Lite-Plus/releases)
 
@@ -77,7 +77,7 @@ docker run -d \
   ghcr.io/nuomiiiii/lite-plus:latest
 ```
 
-固定版本时把标签改成 `ghcr.io/nuomiiiii/lite-plus:0.2.2`。镜像包含 `linux/amd64` 和 `linux/arm64`。
+固定版本时把标签改成 `ghcr.io/nuomiiiii/lite-plus:0.2.3`。镜像包含 `linux/amd64` 和 `linux/arm64`。
 
 更新前先备份 `data`，再拉新镜像并用原来的端口和数据挂载重建容器：
 
@@ -107,7 +107,7 @@ chmod +x Lite-linux-amd64
 
 ## Agent 与远程管理
 
-Lite-Plus 配套 [Lite-Plus-agent `0.2.2.1`](https://github.com/nuomiiiii/Lite-Plus-agent/releases/tag/0.2.2.1)。先在后台添加节点，再打开该节点的「节点配置 → 部署指令」，复制完整命令到目标服务器执行。新安装和 Docker 重建都用该节点自己的部署指令。
+Lite-Plus 配套 [Lite-Plus-agent `0.2.2.3`](https://github.com/nuomiiiii/Lite-Plus-agent/releases/tag/0.2.2.3)。先在后台添加节点，再打开该节点的「节点配置 → 部署指令」，复制完整命令到目标服务器执行。新安装和 Docker 重建都用该节点自己的部署指令。
 
 远程终端、文件管理和远程执行需要同时开启 Lite-Plus「系统设置 → 通用 → 允许远程管理」与 Agent 本地 `--enable-remote-control`，新安装默认关闭。进入远程功能时，已启用通行密钥的账号可用通行密钥验证；已启用两步验证但未使用通行密钥时输入当前验证码；未启用时重新输入管理员密码。浏览器远程终端单次最长 6 小时，空闲 30 分钟会结束。
 

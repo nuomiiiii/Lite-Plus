@@ -275,21 +275,20 @@ func applyDefaultsToNewClient(db *gorm.DB, clientUUID string) (bool, error) {
 		}
 
 		if trafficReportConfig.Enabled {
-			candidate := models.TrafficReportNotification{
-				Client:         clientUUID,
-				Enable:         true,
-				Daily:          trafficReportConfig.Daily,
-				Weekly:         trafficReportConfig.Weekly,
-				Monthly:        trafficReportConfig.Monthly,
-				IncludeTraffic: trafficReportConfig.IncludeTraffic,
-				IncludeBilling: trafficReportConfig.IncludeBilling,
-			}
-			result := tx.Clauses(clause.OnConflict{
+			// Maps keep false booleans. A struct Create would treat
+			// include_traffic=false as empty and fill gorm default:true.
+			result := tx.Model(&models.TrafficReportNotification{}).Clauses(clause.OnConflict{
 				Columns:   []clause.Column{{Name: "client"}},
 				DoNothing: true,
-			}).Select(
-				"client", "enable", "daily", "weekly", "monthly", "include_traffic", "include_billing",
-			).Create(&candidate)
+			}).Create(map[string]interface{}{
+				"client":          clientUUID,
+				"enable":          true,
+				"daily":           trafficReportConfig.Daily,
+				"weekly":          trafficReportConfig.Weekly,
+				"monthly":         trafficReportConfig.Monthly,
+				"include_traffic": trafficReportConfig.IncludeTraffic,
+				"include_billing": trafficReportConfig.IncludeBilling,
+			})
 			if result.Error != nil {
 				return fmt.Errorf("apply traffic report default: %w", result.Error)
 			}

@@ -165,6 +165,7 @@ var phrases = map[string][4]string{
 	"audit.nodemgt_unassign":             {"取消了用户套餐", "Removed a user's plan", "ユーザーのプランを解除しました", "已取消使用者方案"},
 	"audit.nodemgt_user_clear_ips":       {"清除了用户「{{name}}」的在线 IP", "Cleared online IPs for {{name}}", "ユーザー「{{name}}」のオンライン IP を消去しました", "已清除使用者「{{name}}」的線上 IP"},
 	"audit.nodemgt_user_delete":          {"删除了用户「{{name}}」", "Deleted user {{name}}", "ユーザー「{{name}}」を削除しました", "已移除使用者「{{name}}」"},
+	"audit.nodemgt_user_reset_traffic":   {"重置了用户「{{name}}」的已用流量", "Reset used traffic for {{name}}", "ユーザー「{{name}}」の使用量をリセットしました", "已重設使用者「{{name}}」的已用流量"},
 	"audit.nodemgt_user_set_status":      {"将用户「{{name}}」设为「{{status}}」", "Set user {{name}} to {{status}}", "ユーザー「{{name}}」を「{{status}}」に設定しました", "已將使用者「{{name}}」設為「{{status}}」"},
 	"audit.nodemgt_user_upsert":          {"保存了用户「{{name}}」", "Saved user {{name}}", "ユーザー「{{name}}」を保存しました", "已儲存使用者「{{name}}」"},
 	"audit.oauth_init_fail":              {"初始化单点登录失败：{{error}}", "Failed to initialize single sign-on: {{error}}", "シングルサインオンの初期化に失敗しました：{{error}}", "無法初始化 SSO 設定：{{error}}"},

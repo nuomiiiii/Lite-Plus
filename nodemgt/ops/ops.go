@@ -1,6 +1,8 @@
 package ops
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -460,6 +462,63 @@ func (s *Service) RecordUsageFromNode(nodeUUID, userID string, bytes int64, batc
 		_ = control.PushPending(s.Store, targetNode)
 	}
 	return nil
+}
+
+// ResetUserTraffic zeroes one user's already counted bytes and pushes that
+// zero to the user's nodes. The quota, expiry, and monthly reset day stay put.
+// Relay users are rejected so a chain hop cannot be cleared from this action.
+func (s *Service) ResetUserTraffic(userID string) error {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return fmt.Errorf("%w: user required", store.ErrInvalid)
+	}
+	var nodes []string
+	err := s.Store.DB().Transaction(func(tx *gorm.DB) error {
+		inner := store.New(tx)
+		user, err := inner.GetUser(userID)
+		if err != nil {
+			return err
+		}
+		if models.IsRelayUser(user.Kind, user.Username) {
+			return fmt.Errorf("%w: relay user", store.ErrInvalid)
+		}
+		res := tx.Model(&models.NodeUser{}).Where("id = ?", user.ID).Updates(map[string]any{
+			"used_bytes": int64(0),
+			"updated_at": time.Now().UTC(),
+		})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return store.ErrNotFound
+		}
+		op, err := newManualTrafficResetOpID()
+		if err != nil {
+			return err
+		}
+		if err := enqueueUserSync(inner, user.ID, "syncQuota", op); err != nil {
+			return err
+		}
+		nodes, err = inner.NodeIDsForUser(user.ID)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	for _, nodeUUID := range nodes {
+		_ = control.PushPending(s.Store, nodeUUID)
+	}
+	return nil
+}
+
+func newManualTrafficResetOpID() (string, error) {
+	var buf [4]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	// "traffic-reset:" + 8 hex is 22 characters. A later node suffix of
+	// "-" plus a 36-character node id still fits the 64-character operation id.
+	return "traffic-reset:" + hex.EncodeToString(buf[:]), nil
 }
 
 func (s *Service) SyncDueTrafficResets(at time.Time) ([]string, error) {

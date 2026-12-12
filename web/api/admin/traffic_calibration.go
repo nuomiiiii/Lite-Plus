@@ -17,9 +17,23 @@ import (
 	"gorm.io/gorm"
 )
 
+var errNegativeCalibration = errors.New("negative traffic calibration")
+
 type trafficCalibrationRequest struct {
-	TargetUp   int64 `json:"target_up"`
-	TargetDown int64 `json:"target_down"`
+	// Pointers so a missing key is not the same as an explicit 0.
+	// Encoding/json leaves a missing or null field nil and rejects a fractional number.
+	TargetUp   *int64 `json:"target_up"`
+	TargetDown *int64 `json:"target_down"`
+}
+
+func (request trafficCalibrationRequest) usage() (trafficledger.Usage, error) {
+	if request.TargetUp == nil || request.TargetDown == nil {
+		return trafficledger.Usage{}, errors.New("target_up and target_down are required")
+	}
+	if *request.TargetUp < 0 || *request.TargetDown < 0 {
+		return trafficledger.Usage{}, errNegativeCalibration
+	}
+	return trafficledger.Usage{Up: *request.TargetUp, Down: *request.TargetDown}, nil
 }
 
 func findTrafficCalibrationClient(uuid string) (models.Client, error) {
@@ -75,8 +89,13 @@ func UpdateTrafficCalibration(c *gin.Context) {
 		api.RespondError(c, http.StatusBadRequest, "流量校准参数无效："+err.Error())
 		return
 	}
-	if request.TargetUp < 0 || request.TargetDown < 0 {
-		api.RespondError(c, http.StatusBadRequest, "校准后的上传和下载流量不能小于 0")
+	usage, err := request.usage()
+	if err != nil {
+		if errors.Is(err, errNegativeCalibration) {
+			api.RespondError(c, http.StatusBadRequest, "校准后的上传和下载流量不能小于 0")
+			return
+		}
+		api.RespondError(c, http.StatusBadRequest, "请同时填写校准后的上传和下载流量")
 		return
 	}
 	client, err := findTrafficCalibrationClient(c.Param("uuid"))
@@ -94,7 +113,7 @@ func UpdateTrafficCalibration(c *gin.Context) {
 		c.Request.Context(),
 		dbcore.GetDBInstance(),
 		client,
-		trafficledger.Usage{Up: request.TargetUp, Down: request.TargetDown},
+		usage,
 		fmt.Sprint(actor),
 		now,
 	)
@@ -108,8 +127,8 @@ func UpdateTrafficCalibration(c *gin.Context) {
 	}
 	auditlog.Event(c.ClientIP(), fmt.Sprint(actor), "warn", "audit.traffic_calibrate", map[string]string{
 		"name": name,
-		"up":   strconv.FormatInt(request.TargetUp, 10),
-		"down": strconv.FormatInt(request.TargetDown, 10),
+		"up":   strconv.FormatInt(usage.Up, 10),
+		"down": strconv.FormatInt(usage.Down, 10),
 	})
 	api.RespondSuccess(c, gin.H{"available": true, "snapshot": snapshot})
 }
