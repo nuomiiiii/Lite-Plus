@@ -1120,15 +1120,6 @@ func deleteChainTx(tx *gorm.DB, id string) ([]string, error) {
 	}
 	var affected []string
 	if chain.Mode == chainModeReverse {
-		link, err := st.reverseLink(id)
-		if err != nil {
-			return nil, err
-		}
-		if err := tx.Model(&models.Inbound{}).Where("id = ?", link.SourceInboundID).Updates(map[string]any{
-			"enabled": false, "updated_at": now(),
-		}).Error; err != nil {
-			return nil, err
-		}
 		affected = append(affected, chain.HomeNodeUUID)
 	}
 	var landings []models.ForwardLanding

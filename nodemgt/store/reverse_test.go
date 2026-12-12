@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -87,9 +88,10 @@ func TestReverseForwardSnapshotsAndLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	portal, err = st.NodeSnapshot("portal")
 	require.NoError(t, err)
-	disabled := portal["reverse_forwards"].([]v2.ReverseForward)[0]
-	require.False(t, disabled.Enabled)
-	require.Empty(t, disabled.UUID)
+	require.NotContains(t, portal, "reverse_forwards")
+	for _, route := range portal["routes"].([]models.Route) {
+		require.NotEqual(t, row.ID, route.ID)
+	}
 	home, err = st.NodeSnapshot("new-home")
 	require.NoError(t, err)
 	require.NotContains(t, home, "reverse_forwards")
@@ -99,7 +101,7 @@ func TestReverseForwardSnapshotsAndLifecycle(t *testing.T) {
 	require.ElementsMatch(t, []string{"portal", "new-home"}, nodes)
 	after, err := st.GetInbound(source.ID)
 	require.NoError(t, err)
-	require.False(t, after.Enabled)
+	require.True(t, after.Enabled)
 }
 
 func TestReverseDialUsesSourcePublicIPv6AndPort(t *testing.T) {
@@ -115,4 +117,42 @@ func TestReverseDialUsesSourcePublicIPv6AndPort(t *testing.T) {
 	invalid.SettingsJSON = `{"stack":"ipv4","share_strategy":"other","public_host":"2001:db8::8","transport":"tcp","security":"reality","reality_public_key":"fixture","reality_server_names":"example.com"}`
 	_, err = st.reverseDial(invalid)
 	require.ErrorIs(t, err, ErrInvalid)
+}
+
+func TestReverseDialUsesExplicitDomainAndRejectsPrivateNames(t *testing.T) {
+	st := testDB(t)
+	inbound := testInbound("portal-name", "Named entry", "vless", "203.0.113.4", 8443)
+	inbound.SettingsJSON = `{"share_strategy":"other","public_host":"entry.example.com","public_port":443,"transport":"tcp","security":"reality","reality_public_key":"fixture","reality_server_names":"example.com"}`
+	dial, err := st.reverseDial(*inbound)
+	require.NoError(t, err)
+	require.Equal(t, "entry.example.com", dial.Address)
+	require.Equal(t, 443, dial.Port)
+
+	for _, host := range []string{"localhost", "10.1.1.1", "100.64.0.1", "node.local", "metadata.google.internal"} {
+		bad := *inbound
+		bad.SettingsJSON = fmt.Sprintf(`{"share_strategy":"other","public_host":"%s","public_port":443,"transport":"tcp","security":"reality","reality_public_key":"fixture","reality_server_names":"example.com"}`, host)
+		_, err = st.reverseDial(bad)
+		require.ErrorIs(t, err, ErrInvalid)
+	}
+}
+
+func TestReverseSnapshotSkipsBrokenCallback(t *testing.T) {
+	st := testDB(t)
+	source := testInbound("portal", "Return home", "vless", "203.0.113.4", 8443)
+	source.SettingsJSON = `{"share_strategy":"other","public_host":"203.0.113.4","public_port":443,"transport":"tcp","security":"reality","reality_public_key":"fixture","reality_server_names":"example.com","reality_short_id":"ab","flow":"xtls-rprx-vision"}`
+	require.NoError(t, st.UpsertInbound(source))
+	view, _, err := st.UpsertChain(ChainUpsert{Mode: "reverse", HomeNodeUUID: "home", SourceInboundIDs: []string{source.ID}})
+	require.NoError(t, err)
+	require.NoError(t, st.DB().Model(&models.Inbound{}).Where("id = ?", source.ID).Update("settings_json", `{"share_strategy":"other","public_host":"10.1.1.1","public_port":443,"transport":"tcp","security":"reality","reality_public_key":"fixture","reality_server_names":"example.com"}`).Error)
+
+	home, err := st.NodeSnapshot("home")
+	require.NoError(t, err)
+	require.Equal(t, "home", home["node_uuid"])
+	require.NotContains(t, home, "reverse_forwards")
+
+	portal, err := st.NodeSnapshot("portal")
+	require.NoError(t, err)
+	routes := portal["routes"].([]models.Route)
+	require.NotEmpty(t, routes)
+	require.Equal(t, view.ID, routes[0].ID)
 }

@@ -97,7 +97,7 @@ func CompleteProbe(nodeUUID, opID, status, errMsg string, latencyMS int64, statu
 	validIP := ""
 	if okStatus && w.requireExitIP {
 		ip, err := netip.ParseAddr(exitIP)
-		if err != nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.Zone() != "" || ip.Is4In6() || statusCode != 200 {
+		if err != nil || !validReverseExitIP(ip) || statusCode != 200 {
 			okStatus = false
 			trimmedErr = "reverse probe did not return a public IP address"
 		} else {
@@ -116,6 +116,16 @@ func CompleteProbe(nodeUUID, opID, status, errMsg string, latencyMS int64, statu
 	default:
 	}
 	return true, nil
+}
+
+func validReverseExitIP(ip netip.Addr) bool {
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.Zone() != "" || ip.Is4In6() {
+		return false
+	}
+	if ip.Is4() {
+		return !netip.MustParsePrefix("100.64.0.0/10").Contains(ip)
+	}
+	return netip.MustParsePrefix("2000::/3").Contains(ip)
 }
 
 // ProbeOutbound asks an online Agent to test connectivity through a live

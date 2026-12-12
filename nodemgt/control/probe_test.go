@@ -89,6 +89,7 @@ func TestReverseProbeRequiresObservedPublicIP(t *testing.T) {
 		{ip: "fe80::5"},
 		{ip: ""},
 		{ip: "192.168.0.1"},
+		{ip: "100.64.1.1"},
 	} {
 		t.Run(test.ip, func(t *testing.T) {
 			probeDispatchEvent = func(node, method string, params any) bool {

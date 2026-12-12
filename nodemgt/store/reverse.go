@@ -146,23 +146,42 @@ func (s *Store) reverseDial(source models.Inbound) (v2.ReverseForward, error) {
 	ip, _ := netip.ParseAddr(address)
 	stack := strings.ToLower(strings.TrimSpace(cfg.Stack))
 	share := inboundcfg.NormalizeShareStrategy(cfg.ShareStrategy)
-	if !ip.IsValid() || share == "node" || (share == "none" && strings.TrimSpace(cfg.PublicHost) == "") {
-		v4, v6 := s.nodeIPs(source.NodeUUID)
-		// Preserve IPv4 as the default for existing dual-stack inbounds.
-		for _, fallback := range []string{v4, v6} {
-			candidate, _ := netip.ParseAddr(fallback)
-			if validReverseCallbackIP(candidate, stack) {
-				ip = candidate
-				break
+	explicitHost := strings.TrimSpace(cfg.PublicHost) != ""
+	callbackHost := ""
+	if share == "other" || (share == "none" && explicitHost) {
+		switch {
+		case validReverseCallbackIP(ip, stack):
+			callbackHost = ip.String()
+		default:
+			host, ok := publicReverseHostname(address)
+			if !ok {
+				return v2.ReverseForward{}, fmt.Errorf("%w: chain_reverse_requires_public_ip", ErrInvalid)
+			}
+			callbackHost = host
+		}
+	} else {
+		if !ip.IsValid() || share == "node" || (share == "none" && !explicitHost) {
+			v4, v6 := s.nodeIPs(source.NodeUUID)
+			// Preserve IPv4 as the default for existing dual-stack inbounds.
+			for _, fallback := range []string{v4, v6} {
+				candidate, _ := netip.ParseAddr(fallback)
+				if validReverseCallbackIP(candidate, stack) {
+					ip = candidate
+					break
+				}
 			}
 		}
+		if !validReverseCallbackIP(ip, stack) {
+			return v2.ReverseForward{}, fmt.Errorf("%w: chain_reverse_requires_public_ip", ErrInvalid)
+		}
+		callbackHost = ip.String()
 	}
 	if cfg.PublicPort > 0 {
 		port = cfg.PublicPort
 	} else if port == 0 {
 		port = source.Port
 	}
-	if !validReverseCallbackIP(ip, stack) || port <= 0 || port > 65535 {
+	if port <= 0 || port > 65535 {
 		return v2.ReverseForward{}, fmt.Errorf("%w: chain_reverse_requires_public_ip", ErrInvalid)
 	}
 	fp := cfg.Fingerprint
@@ -171,9 +190,37 @@ func (s *Store) reverseDial(source models.Inbound) (v2.ReverseForward, error) {
 	}
 	shortID, _, _ := strings.Cut(cfg.RealityShortID, ",")
 	return v2.ReverseForward{
-		Address: ip.String(), Port: port, Flow: cfg.Flow, PublicKey: cfg.RealityPublicKey,
+		Address: callbackHost, Port: port, Flow: cfg.Flow, PublicKey: cfg.RealityPublicKey,
 		SNI: inboundcfg.ShareSNI(cfg), ShortID: strings.TrimSpace(shortID), Fingerprint: fp,
 	}, nil
+}
+
+func publicReverseHostname(raw string) (string, bool) {
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
+	if host == "" || len(host) > 253 || strings.ContainsAny(host, " \t/\\@:") {
+		return "", false
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return "", false
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return "", false
+	}
+	labels := strings.Split(host, ".")
+	if len(labels) < 2 {
+		return "", false
+	}
+	for _, label := range labels {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return "", false
+		}
+		for _, r := range label {
+			if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' {
+				return "", false
+			}
+		}
+	}
+	return host, true
 }
 
 func validReverseCallbackIP(ip netip.Addr, stack string) bool {
@@ -199,42 +246,53 @@ func (s *Store) reverseSnapshot(nodeUUID string) ([]v2.ReverseForward, []models.
 	for _, chain := range chains {
 		link, err := s.reverseLink(chain.ID)
 		if err != nil {
+			if isNotFound(err) {
+				continue
+			}
 			return nil, nil, err
 		}
 		source, err := s.GetInbound(link.SourceInboundID)
 		if err != nil {
+			if isNotFound(err) {
+				continue
+			}
 			return nil, nil, err
 		}
 		enabled := chain.Enabled && source.Enabled
 		if source.NodeUUID == nodeUUID {
+			if !enabled {
+				continue
+			}
+			row := v2.ReverseForward{ID: chain.ID, InboundID: source.ID, Enabled: true}
 			rule, err := json.Marshal(map[string]string{"inbound_id": source.ID, "outbound_id": "block"})
 			if err != nil {
 				return nil, nil, err
 			}
-			// Older agents still block this dedicated ingress using a normal route.
+			// Block ordinary use only while the reverse tunnel is on.
 			guards = append(guards, models.Route{
 				ID: chain.ID, NodeUUID: nodeUUID, Enabled: true, Priority: -2147483648,
 				RuleJSON: string(rule),
 			})
-			row := v2.ReverseForward{ID: chain.ID, InboundID: source.ID, Enabled: enabled}
-			if enabled {
-				row.Flow = inboundcfg.Parse(source.SettingsJSON).Flow
-				row.UUID, err = secretcrypt.Open(chain.ReverseSecret)
-				if err != nil {
-					return nil, nil, err
-				}
+			row.Flow = inboundcfg.Parse(source.SettingsJSON).Flow
+			opened, openErr := secretcrypt.Open(chain.ReverseSecret)
+			if openErr != nil {
+				row.Enabled = false
+				row.Flow = ""
+			} else {
+				row.UUID = opened
 			}
 			rows = append(rows, row)
 		} else if enabled {
 			row, err := s.reverseDial(*source)
 			if err != nil {
-				return nil, nil, err
+				continue
+			}
+			opened, openErr := secretcrypt.Open(chain.ReverseSecret)
+			if openErr != nil {
+				continue
 			}
 			row.ID, row.Enabled = chain.ID, true
-			row.UUID, err = secretcrypt.Open(chain.ReverseSecret)
-			if err != nil {
-				return nil, nil, err
-			}
+			row.UUID = opened
 			rows = append(rows, row)
 		}
 	}

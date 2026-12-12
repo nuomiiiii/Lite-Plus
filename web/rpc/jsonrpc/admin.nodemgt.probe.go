@@ -313,6 +313,9 @@ func nodemgtChainTest(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.J
 }
 
 func nodemgtReverseChainTest(ctx context.Context, st *store.Store, view *store.ChainView) (any, *rpc.JsonRpcError) {
+	if !view.Enabled {
+		return nil, nodemgtErr(fmt.Errorf("%w: chain_reverse_disabled", store.ErrInvalid))
+	}
 	if len(view.Sources) != 1 {
 		return nil, nodemgtErr(fmt.Errorf("%w: chain_reverse_endpoints", store.ErrInvalid))
 	}
