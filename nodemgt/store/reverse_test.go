@@ -156,3 +156,68 @@ func TestReverseSnapshotSkipsBrokenCallback(t *testing.T) {
 	require.NotEmpty(t, routes)
 	require.Equal(t, view.ID, routes[0].ID)
 }
+
+func TestReverseDisableWithoutPublicAddress(t *testing.T) {
+	st := testDB(t)
+	require.NoError(t, st.DB().Exec("CREATE TABLE clients (uuid TEXT PRIMARY KEY, ipv4 TEXT, ipv6 TEXT)").Error)
+	require.NoError(t, st.DB().Exec("INSERT INTO clients VALUES ('portal', '203.0.113.4', '')").Error)
+	source := testInbound("portal", "Entry", "vless", "203.0.113.4", 8443)
+	source.SettingsJSON = `{"share_strategy":"node","stack":"ipv4","security":"reality","reality_public_key":"fixture","reality_server_names":"example.com"}`
+	require.NoError(t, st.UpsertInbound(source))
+	in := ChainUpsert{Mode: "reverse", HomeNodeUUID: "home", SourceInboundIDs: []string{source.ID}}
+	view, _, err := st.UpsertChain(in)
+	require.NoError(t, err)
+	require.NoError(t, st.DB().Exec("UPDATE clients SET ipv4 = '' WHERE uuid = 'portal'").Error)
+
+	in.ID, in.Enabled = view.ID, ptrBool(false)
+	disabled, nodes, err := st.UpsertChain(in)
+	require.NoError(t, err)
+	require.False(t, disabled.Enabled)
+	require.ElementsMatch(t, []string{"portal", "home"}, nodes)
+	in.Enabled = ptrBool(true)
+	_, _, err = st.UpsertChain(in)
+	require.ErrorIs(t, err, ErrInvalid)
+	source.Enabled = false
+	require.NoError(t, st.UpsertInbound(source))
+	source.Enabled = true
+	require.ErrorIs(t, st.UpsertInbound(source), ErrInvalid)
+}
+
+func TestReverseProbeTracksHomeProfile(t *testing.T) {
+	st := testDB(t)
+	source := testInbound("portal", "Entry", "vless", "203.0.113.4", 8443)
+	source.SettingsJSON = `{"share_strategy":"other","public_host":"203.0.113.4","security":"reality","reality_public_key":"fixture","reality_server_names":"example.com"}`
+	require.NoError(t, st.UpsertInbound(source))
+	view, _, err := st.UpsertChain(ChainUpsert{Mode: "reverse", HomeNodeUUID: "home", SourceInboundIDs: []string{source.ID}})
+	require.NoError(t, err)
+	source, err = st.GetInbound(source.ID)
+	require.NoError(t, err)
+	doh := []string{"https://example.org/dns-query"}
+	for _, step := range []struct {
+		node, stack string
+		doh         *[]string
+		changed     bool
+	}{
+		{"other", "ipv6", nil, false},
+		{"home", "dual", nil, false},
+		{"home", "ipv6", nil, true},
+		{"home", "ipv6", &doh, true},
+		{"home", "ipv6", nil, false}, // older clients omit DoH
+		{"home", "ipv6", &[]string{}, true},
+	} {
+		probe := models.ReverseProbeResult{OK: true, ExitIP: "203.0.113.5", CheckedAt: now()}
+		saved, err := st.SaveReverseProbe(view, source, probe)
+		require.NoError(t, err)
+		require.True(t, saved)
+		_, err = st.UpsertNodeProfile(step.node, step.stack, step.doh)
+		require.NoError(t, err)
+		current, err := st.GetChainView(view.ID)
+		require.NoError(t, err)
+		require.Equal(t, step.changed, current.ReverseProbe == nil)
+		probe.CheckedAt = now()
+		saved, err = st.SaveReverseProbe(view, source, probe)
+		require.NoError(t, err)
+		require.Equal(t, !step.changed, saved, "late report after %+v", step)
+		view = current
+	}
+}
