@@ -86,40 +86,43 @@ type mcpTransfer struct {
 	mu   sync.Mutex
 	ioMu sync.Mutex
 
-	ID                string
-	LeaseID           string
-	OperationID       string
-	AgentUUID         string
-	Direction         string
-	Path              string
-	DeclaredSize      int64
-	ReservedBytes     int64
-	TransferredBytes  int64
-	LastChunkStart    int64
-	HasLastChunk      bool
-	Overwrite         bool
-	ExpectedSHA256    string
-	ActualSHA256      string
-	AllowURLToken     bool
-	ClientServed      bool
-	ServedIntervals   []byteInterval
-	ServedOverflow    bool
+	ID                  string
+	LeaseID             string
+	OperationID         string
+	AgentUUID           string
+	Direction           string
+	Path                string
+	DeclaredSize        int64
+	ReservedBytes       int64
+	TransferredBytes    int64
+	LastChunkStart      int64
+	HasLastChunk        bool
+	Overwrite           bool
+	ExpectedSHA256      string
+	ActualSHA256        string
+	AllowURLToken       bool
+	ClientServed        bool
+	ServedIntervals     []byteInterval
+	ServedOverflow      bool
+	AgentServed         bool
+	AgentIntervals      []byteInterval
+	AgentOverflow       bool
 	CapabilityHash      string
 	AgentTicketHash     string
 	CompletedTicketHash string
 	State               string
-	Error             string
-	TempPath          string
-	CreatedAt         time.Time
-	ActivatedAt       time.Time
-	LastActivity      time.Time
-	ActivateExpiresAt time.Time
-	LeaseExpiresAt    time.Time
-	FinishedAt        time.Time
-	ActiveIO          int
-	CleanupPending    bool
-	ctx               context.Context
-	cancel            context.CancelFunc
+	Error               string
+	TempPath            string
+	CreatedAt           time.Time
+	ActivatedAt         time.Time
+	LastActivity        time.Time
+	ActivateExpiresAt   time.Time
+	LeaseExpiresAt      time.Time
+	FinishedAt          time.Time
+	ActiveIO            int
+	CleanupPending      bool
+	ctx                 context.Context
+	cancel              context.CancelFunc
 }
 
 type transferPublication struct {
@@ -768,25 +771,32 @@ func (tr *mcpTransfer) effectiveExpiryLocked() time.Time {
 }
 
 func (tr *mcpTransfer) recordServedRangeLocked(start, end, size int64) {
-	if size == 0 {
-		tr.ClientServed = true
-		return
+	tr.ServedIntervals, tr.ServedOverflow, tr.ClientServed = noteCoveredRange(tr.ServedIntervals, tr.ServedOverflow, tr.ClientServed, start, end, size)
+}
+
+func (tr *mcpTransfer) recordAgentRangeLocked(start, end, size int64) {
+	tr.AgentIntervals, tr.AgentOverflow, tr.AgentServed = noteCoveredRange(tr.AgentIntervals, tr.AgentOverflow, tr.AgentServed, start, end, size)
+}
+
+func noteCoveredRange(intervals []byteInterval, overflow, covered bool, start, end, size int64) ([]byteInterval, bool, bool) {
+	if size == 0 || (start == 0 && end >= size) {
+		return nil, false, true
 	}
-	if tr.ClientServed || tr.ServedOverflow || start < 0 || end <= start {
-		return
+	if covered || overflow || start < 0 || end <= start {
+		return intervals, overflow, covered
 	}
 	if end > size {
 		end = size
 	}
-	tr.ServedIntervals = append(tr.ServedIntervals, byteInterval{Start: start, End: end})
-	sort.Slice(tr.ServedIntervals, func(i, j int) bool {
-		if tr.ServedIntervals[i].Start == tr.ServedIntervals[j].Start {
-			return tr.ServedIntervals[i].End < tr.ServedIntervals[j].End
+	intervals = append(intervals, byteInterval{Start: start, End: end})
+	sort.Slice(intervals, func(i, j int) bool {
+		if intervals[i].Start == intervals[j].Start {
+			return intervals[i].End < intervals[j].End
 		}
-		return tr.ServedIntervals[i].Start < tr.ServedIntervals[j].Start
+		return intervals[i].Start < intervals[j].Start
 	})
-	merged := tr.ServedIntervals[:0]
-	for _, iv := range tr.ServedIntervals {
+	merged := intervals[:0]
+	for _, iv := range intervals {
 		if len(merged) == 0 || iv.Start > merged[len(merged)-1].End {
 			merged = append(merged, iv)
 			continue
@@ -795,16 +805,13 @@ func (tr *mcpTransfer) recordServedRangeLocked(start, end, size int64) {
 			merged[len(merged)-1].End = iv.End
 		}
 	}
-	tr.ServedIntervals = merged
-	if len(tr.ServedIntervals) == 1 && tr.ServedIntervals[0].Start == 0 && tr.ServedIntervals[0].End >= size {
-		tr.ClientServed = true
-		tr.ServedIntervals = nil
-		return
+	if len(merged) == 1 && merged[0].Start == 0 && merged[0].End >= size {
+		return nil, false, true
 	}
-	if len(tr.ServedIntervals) > mcpTransferMaxServedIntervals {
-		tr.ServedOverflow = true
-		tr.ServedIntervals = nil
+	if len(merged) > mcpTransferMaxServedIntervals {
+		return nil, true, false
 	}
+	return merged, false, covered
 }
 
 func (tr *mcpTransfer) auditSummaryLocked() string {
@@ -825,6 +832,9 @@ func (tr *mcpTransfer) auditSummaryLocked() string {
 	}
 	if tr.Error != "" {
 		summary["error"] = tr.Error
+	}
+	if tr.ClientServed {
+		summary["client_served"] = true
 	}
 	encoded, err := json.Marshal(summary)
 	if err != nil {
@@ -1636,11 +1646,20 @@ func handleClientTransferDownload(c *gin.Context, transferID string) {
 	c.Status(statusCode)
 	if length == 0 {
 		tr.mu.Lock()
+		opID, summary, served := "", "", false
 		if !tr.CleanupPending && !transferStateIsTerminal(tr.State) {
 			tr.recordServedRangeLocked(0, 0, size)
 			tr.LastActivity = mcpTransferNowFunc()
+			if tr.ClientServed {
+				served = true
+				opID = tr.OperationID
+				summary = tr.auditSummaryLocked()
+			}
 		}
 		tr.mu.Unlock()
+		if served {
+			updateTransferOperationTerminal(opID, opSucceeded, 0, summary, mcpTransferNowFunc())
+		}
 		return
 	}
 
@@ -1653,13 +1672,22 @@ func handleClientTransferDownload(c *gin.Context, transferID string) {
 	buf := make([]byte, mcpTransferCopyBufBytes)
 	written, copyErr := io.CopyBuffer(c.Writer, reader, buf)
 	tr.mu.Lock()
+	opID, summary, served := "", "", false
 	if !tr.CleanupPending && !transferStateIsTerminal(tr.State) {
 		if copyErr == nil && written == length {
 			tr.recordServedRangeLocked(start, start+written, size)
 		}
 		tr.LastActivity = mcpTransferNowFunc()
+		if tr.ClientServed {
+			served = true
+			opID = tr.OperationID
+			summary = tr.auditSummaryLocked()
+		}
 	}
 	tr.mu.Unlock()
+	if served {
+		updateTransferOperationTerminal(opID, opSucceeded, 0, summary, mcpTransferNowFunc())
+	}
 }
 
 // --- Agent <-> Lite HTTP Data Plane ---
@@ -1843,6 +1871,12 @@ func handleAgentTransferGetChunk(c *gin.Context) {
 	c.Header("X-Lite-Transfer-EOF", strconv.FormatBool(eof))
 	c.Status(http.StatusOK)
 	if length == 0 {
+		tr.mu.Lock()
+		if !tr.CleanupPending && !transferStateIsTerminal(tr.State) {
+			tr.recordAgentRangeLocked(offset, offset, size)
+			tr.LastActivity = mcpTransferNowFunc()
+		}
+		tr.mu.Unlock()
 		return
 	}
 
@@ -1853,9 +1887,12 @@ func handleAgentTransferGetChunk(c *gin.Context) {
 		r:   section,
 	}
 	buf := make([]byte, mcpTransferCopyBufBytes)
-	_, _ = io.CopyBuffer(c.Writer, reader, buf)
+	written, copyErr := io.CopyBuffer(c.Writer, reader, buf)
 	tr.mu.Lock()
 	if !tr.CleanupPending && !transferStateIsTerminal(tr.State) {
+		if copyErr == nil && written == length {
+			tr.recordAgentRangeLocked(offset, offset+written, size)
+		}
 		tr.LastActivity = mcpTransferNowFunc()
 	}
 	tr.mu.Unlock()
@@ -2084,6 +2121,8 @@ func handleAgentTransferComplete(c *gin.Context) {
 	declaredSize := tr.DeclaredSize
 	transferred := tr.TransferredBytes
 	expectedSHA := tr.ExpectedSHA256
+	tempPath := tr.TempPath
+	agentServed := tr.AgentServed
 	tr.mu.Unlock()
 
 	if direction == transferDirUpload {
@@ -2091,12 +2130,23 @@ func handleAgentTransferComplete(c *gin.Context) {
 			c.JSON(http.StatusConflict, gin.H{"error": "upload cannot be finalized in current state", "state": state})
 			return
 		}
+		tr.mu.Lock()
+		agentServed = tr.AgentServed
+		tr.mu.Unlock()
+		if declaredSize > 0 && !agentServed {
+			c.JSON(http.StatusConflict, gin.H{"error": "agent has not fetched the complete file"})
+			return
+		}
 		if body.Size != nil && *body.Size != declaredSize {
 			terminateTransferLockedIO(tr, transferStateFailed, "agent reported size mismatch", opFailed)
 			c.JSON(http.StatusConflict, gin.H{"error": "agent reported size mismatch"})
 			return
 		}
-		if expectedSHA != "" && sha != "" && !strings.EqualFold(sha, expectedSHA) {
+		if expectedSHA != "" && !strings.EqualFold(sha, expectedSHA) {
+			if sha == "" {
+				c.JSON(http.StatusConflict, gin.H{"error": "agent sha256 is required"})
+				return
+			}
 			terminateTransferLockedIO(tr, transferStateFailed, "agent reported sha256 mismatch", opFailed)
 			c.JSON(http.StatusConflict, gin.H{"error": "agent reported sha256 mismatch"})
 			return
@@ -2144,6 +2194,18 @@ func handleAgentTransferComplete(c *gin.Context) {
 			c.JSON(http.StatusConflict, gin.H{"error": "download is incomplete", "collected": transferred, "declared_bytes": declaredSize})
 			return
 		}
+		sum, hashErr := hashFileSHA256(tempPath)
+		if hashErr != nil {
+			terminateTransferLockedIO(tr, transferStateFailed, "failed to hash download", opFailed)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to hash download"})
+			return
+		}
+		if sha != "" && !strings.EqualFold(sha, sum) {
+			terminateTransferLockedIO(tr, transferStateFailed, "agent reported sha256 mismatch", opFailed)
+			c.JSON(http.StatusConflict, gin.H{"error": "agent reported sha256 mismatch"})
+			return
+		}
+		sha = sum
 		now := mcpTransferNowFunc()
 		tr.mu.Lock()
 		if tr.CleanupPending || transferStateIsTerminal(tr.State) || tr.State != transferStateCollecting {

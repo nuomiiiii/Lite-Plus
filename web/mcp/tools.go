@@ -725,9 +725,11 @@ func fileTool(lease models.MCPLease, fileType string, args map[string]any, now t
 	rawOutput := updated.Output
 	truncated := updated.Truncated
 	if fileType == "file.download.read" {
-		if transient, transientTruncated, ok := takeTransientOutput(op.ID); ok {
+		if transient, transientTruncated, ok := peekTransientOutput(op.ID); ok {
 			rawOutput = transient
 			truncated = truncated || transientTruncated
+		} else if updated.State == opSucceeded && downloadReadOmitted(updated.Output) {
+			return nil, errTool("download chunk is no longer available; read it again")
 		}
 	}
 	if truncated {

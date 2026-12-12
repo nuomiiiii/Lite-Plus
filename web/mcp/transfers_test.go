@@ -533,6 +533,16 @@ func TestHTTPFileTransferUploadEndToEnd(t *testing.T) {
 	}
 	agentTicket := f.dispatched[0].AgentTicket
 
+	earlyBody, _ := json.Marshal(map[string]any{"size": len(full), "sha256": wantSHA})
+	reqEarlyComplete := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:27777/api/clients/transfers/"+trID+"/complete", bytes.NewReader(earlyBody))
+	reqEarlyComplete.Header.Set("X-Test-Agent-UUID", f.node.UUID)
+	reqEarlyComplete.Header.Set("X-Lite-Transfer-Ticket", agentTicket)
+	recEarlyComplete := httptest.NewRecorder()
+	f.engine.ServeHTTP(recEarlyComplete, reqEarlyComplete)
+	if recEarlyComplete.Code != http.StatusConflict || !strings.Contains(recEarlyComplete.Body.String(), "has not fetched") {
+		t.Fatalf("complete before fetch status=%d body=%s", recEarlyComplete.Code, recEarlyComplete.Body.String())
+	}
+
 	// Wrong agent UUID rejected.
 	reqWrongAgent := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:27777/api/clients/transfers/"+trID+"/chunks?offset=0&length=100", nil)
 	reqWrongAgent.Header.Set("X-Test-Agent-UUID", "node-other")
@@ -1660,6 +1670,15 @@ func TestAgentTransferCompleteIdempotentReplayAndCancelledState(t *testing.T) {
 	}
 	agentTicket := f.dispatched[0].AgentTicket
 
+	reqGet := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/clients/transfers/%s/chunks?offset=0&length=%d", transferID, len(payload)), nil)
+	reqGet.Header.Set("X-Test-Agent-UUID", f.node.UUID)
+	reqGet.Header.Set("X-Lite-Transfer-Ticket", agentTicket)
+	recGet := httptest.NewRecorder()
+	f.engine.ServeHTTP(recGet, reqGet)
+	if recGet.Code != http.StatusOK || !bytes.Equal(recGet.Body.Bytes(), payload) {
+		t.Fatalf("agent fetch status=%d body=%q", recGet.Code, recGet.Body.String())
+	}
+
 	completeBody := fmt.Sprintf(`{"size":%d,"sha256":%q}`, len(payload), shaHex)
 	sendAgentComplete := func(body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "/api/clients/transfers/"+transferID+"/complete", strings.NewReader(body))
@@ -1771,6 +1790,14 @@ func TestAgentUploadCompleteVsCancelAtomicWinner(t *testing.T) {
 		t.Fatalf("client complete status=%d", compClientRec.Code)
 	}
 	agentTicket := f.dispatched[0].AgentTicket
+	reqGet := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/clients/transfers/%s/chunks?offset=0&length=%d", transferID, len(payload)), nil)
+	reqGet.Header.Set("X-Test-Agent-UUID", f.node.UUID)
+	reqGet.Header.Set("X-Lite-Transfer-Ticket", agentTicket)
+	recGet := httptest.NewRecorder()
+	f.engine.ServeHTTP(recGet, reqGet)
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("agent fetch status=%d body=%s", recGet.Code, recGet.Body.String())
+	}
 
 	// Interleave a concurrent cancel right before upload complete acquires tr.mu.
 	// Note cancel runs in a goroutine because terminateTransfer acquires tr.ioMu
