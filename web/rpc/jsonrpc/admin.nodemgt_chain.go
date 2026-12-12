@@ -44,12 +44,19 @@ func nodemgtChainUpsert(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc
 		landings = []string{p.LandingInboundID}
 	}
 	st := nodemgtST()
+	p.ID = strings.TrimSpace(p.ID)
+	p.Mode = strings.TrimSpace(p.Mode)
 	if p.Mode == "" && p.ID != "" {
-		if existing, err := st.GetChainView(p.ID); err == nil {
-			p.Mode = existing.Mode
+		existing, err := st.GetChainView(p.ID)
+		if err != nil {
+			return nil, nodemgtErr(err)
 		}
+		p.Mode = existing.Mode
 	}
-	if p.Mode == "reverse" && (p.Enabled == nil || *p.Enabled) && len(p.SourceInboundIDs) == 1 {
+	if p.Mode == "reverse" && (p.Enabled == nil || *p.Enabled) {
+		if len(p.SourceInboundIDs) != 1 || strings.TrimSpace(p.SourceInboundIDs[0]) == "" {
+			return nil, nodemgtErr(fmt.Errorf("%w: chain_reverse_endpoints", store.ErrInvalid))
+		}
 		source, err := st.GetInbound(strings.TrimSpace(p.SourceInboundIDs[0]))
 		if err != nil {
 			return nil, nodemgtErr(err)
