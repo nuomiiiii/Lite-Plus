@@ -2,13 +2,16 @@ package jsonrpc
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/nuomiiiii/lite/nodemgt/control"
 	"github.com/nuomiiiii/lite/nodemgt/models"
+	"github.com/nuomiiiii/lite/nodemgt/secretcrypt"
 	"github.com/nuomiiiii/lite/nodemgt/store"
 	"github.com/nuomiiiii/lite/pkg/rpc"
 )
@@ -165,6 +168,10 @@ func nodemgtChainTest(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.J
 		}, nil
 	}
 
+	if view.Mode == "reverse" {
+		return nodemgtReverseChainTest(ctx, st, view)
+	}
+
 	landingByID := make(map[string]store.ChainLandingView, len(view.Landings))
 	for _, landing := range view.Landings {
 		landingByID[landing.LandingInboundID] = landing
@@ -303,4 +310,44 @@ func nodemgtChainTest(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.J
 		resp["error"] = firstErr
 	}
 	return resp, nil
+}
+
+func nodemgtReverseChainTest(ctx context.Context, st *store.Store, view *store.ChainView) (any, *rpc.JsonRpcError) {
+	if !view.Enabled {
+		return nil, nodemgtErr(fmt.Errorf("%w: chain_reverse_disabled", store.ErrInvalid))
+	}
+	if len(view.Sources) != 1 {
+		return nil, nodemgtErr(fmt.Errorf("%w: chain_reverse_endpoints", store.ErrInvalid))
+	}
+	source, err := st.GetInbound(view.Sources[0].SourceInboundID)
+	if err != nil {
+		return nil, nodemgtErr(err)
+	}
+	res := control.OutboundProbeResult{Error: "chain ingress is disabled"}
+	if source.Enabled {
+		secret, err := secretcrypt.Open(view.ReverseSecret)
+		if err != nil {
+			return nil, nodemgtErr(err)
+		}
+		revision := fmt.Sprintf("%x", sha256.Sum256([]byte(secret)))
+		res = control.ProbeReverse(ctx, source.NodeUUID, view.ID, revision, nodemgtProbeRPCTimeout)
+	}
+	probe := models.ReverseProbeResult{
+		OK: res.OK, ExitIP: res.ExitIP, Error: res.Error,
+		LatencyMS: res.LatencyMS, CheckedAt: time.Now().UTC(),
+	}
+	saved, err := st.SaveReverseProbe(view, source, probe)
+	if err != nil {
+		return nil, nodemgtErr(err)
+	}
+	if !saved {
+		return nil, nodemgtErr(fmt.Errorf("%w: chain_reverse_probe_changed", store.ErrConflict))
+	}
+	return map[string]any{
+		"ok":             probe.OK,
+		"error":          probe.Error,
+		"chain_id":       view.ID,
+		"min_latency_ms": probe.LatencyMS,
+		"reverse_probe":  probe,
+	}, nil
 }

@@ -53,6 +53,8 @@ type ChainHopView struct {
 type ChainUpsert struct {
 	ID                string
 	Name              string
+	Mode              string
+	HomeNodeUUID      string
 	Strategy          string
 	BackupDirect      *bool
 	FallbackDirect    *bool
@@ -106,7 +108,7 @@ func (s *Store) ListChainViews(nodeUUID string) ([]ChainView, error) {
 			inboundIDs = append(inboundIDs, id)
 		}
 		var inboundRows []models.Inbound
-		if err := s.db.Select("id, name, node_uuid, protocol, port").Where("id IN ?", inboundIDs).Find(&inboundRows).Error; err != nil {
+		if err := s.db.Select("id, name, node_uuid, protocol, port, updated_at").Where("id IN ?", inboundIDs).Find(&inboundRows).Error; err != nil {
 			return nil, err
 		}
 		for _, in := range inboundRows {
@@ -146,6 +148,20 @@ func (s *Store) UpsertChain(in ChainUpsert) (*ChainView, []string, error) {
 		} else if !isNotFound(err) {
 			return nil, nil, err
 		}
+	}
+	mode := strings.TrimSpace(in.Mode)
+	if mode == "" && existing != nil {
+		mode = existing.Mode
+	}
+	if mode == "" {
+		mode = "forward"
+	}
+	if (existing != nil && (existing.Mode == chainModeReverse) != (mode == chainModeReverse)) ||
+		(mode != "forward" && mode != chainModeReverse) {
+		return nil, nil, fmt.Errorf("%w: chain_mode_invalid", ErrInvalid)
+	}
+	if mode == chainModeReverse {
+		return s.upsertReverseChain(in)
 	}
 	strategyRaw := strings.TrimSpace(in.Strategy)
 	strategy := normalizeChainStrategy(in.Strategy)
@@ -196,6 +212,12 @@ func (s *Store) UpsertChain(in ChainUpsert) (*ChainView, []string, error) {
 	}
 	landingRows := make([]models.Inbound, 0, len(landings))
 	for _, id := range landings {
+		if reverse, err := s.reverseChainForInbound(id); err != nil || reverse != nil {
+			if err != nil {
+				return nil, nil, err
+			}
+			return nil, nil, fmt.Errorf("%w: chain_reverse_in_use", ErrConflict)
+		}
 		row, err := s.GetInbound(id)
 		if err != nil {
 			return nil, nil, err
@@ -204,6 +226,12 @@ func (s *Store) UpsertChain(in ChainUpsert) (*ChainView, []string, error) {
 	}
 	sourceRows := make([]models.Inbound, 0, len(sources))
 	for _, id := range sources {
+		if reverse, err := s.reverseChainForInbound(id); err != nil || reverse != nil {
+			if err != nil {
+				return nil, nil, err
+			}
+			return nil, nil, fmt.Errorf("%w: chain_reverse_in_use", ErrConflict)
+		}
 		row, err := s.GetInbound(id)
 		if err != nil {
 			return nil, nil, err
@@ -400,6 +428,10 @@ func (s *Store) SyncChainsForLanding(inboundID string) ([]string, error) {
 	}
 	var affected []string
 	for i := range chains {
+		if chains[i].Mode == chainModeReverse {
+			affected = append(affected, chains[i].HomeNodeUUID)
+			continue
+		}
 		view, err := s.chainView(chains[i])
 		if err != nil {
 			return affected, err
@@ -541,6 +573,14 @@ func assembleChainView(row models.ForwardChain, landings []models.ForwardLanding
 			view.SourceNames = append(view.SourceNames, hop.SourceName)
 		}
 	}
+	if probe := row.ReverseProbe; probe != nil {
+		if row.Mode != chainModeReverse || !row.Enabled || len(links) != 1 {
+			view.ReverseProbe = nil
+		} else if source, ok := inboundByID[links[0].SourceInboundID]; !ok ||
+			probe.CheckedAt.IsZero() || probe.CheckedAt.Before(row.UpdatedAt) || probe.CheckedAt.Before(source.UpdatedAt) {
+			view.ReverseProbe = nil
+		}
+	}
 	view.Strategy, view.BackupDirect, view.FallbackDirect = interpretChainHA(view.Strategy, view.BackupDirect, view.FallbackDirect, len(view.Landings))
 	return view
 }
@@ -572,7 +612,7 @@ func (s *Store) chainView(row models.ForwardChain) (ChainView, error) {
 			ids = append(ids, id)
 		}
 		var inboundRows []models.Inbound
-		if err := s.db.Select("id, name, node_uuid, protocol, port").Where("id IN ?", ids).Find(&inboundRows).Error; err != nil {
+		if err := s.db.Select("id, name, node_uuid, protocol, port, updated_at").Where("id IN ?", ids).Find(&inboundRows).Error; err != nil {
 			return ChainView{}, err
 		}
 		for _, in := range inboundRows {
@@ -583,6 +623,9 @@ func (s *Store) chainView(row models.ForwardChain) (ChainView, error) {
 }
 
 func chainOnNode(view ChainView, nodeUUID string) bool {
+	if view.HomeNodeUUID == nodeUUID {
+		return true
+	}
 	for _, landing := range view.Landings {
 		if landing.LandingNodeUUID == nodeUUID {
 			return true
@@ -1071,10 +1114,14 @@ func deleteChainTx(tx *gorm.DB, id string) ([]string, error) {
 		return nil, ErrNotFound
 	}
 	st := New(tx)
-	if _, err := st.getChain(id); err != nil {
+	chain, err := st.getChain(id)
+	if err != nil {
 		return nil, err
 	}
 	var affected []string
+	if chain.Mode == chainModeReverse {
+		affected = append(affected, chain.HomeNodeUUID)
+	}
 	var landings []models.ForwardLanding
 	if err := tx.Where("chain_id = ?", id).Find(&landings).Error; err != nil {
 		return nil, err
@@ -1110,6 +1157,14 @@ func detachInboundChainsTx(tx *gorm.DB, inboundID string) ([]string, error) {
 		return nil, err
 	}
 	for i := range chains {
+		if chains[i].Mode == chainModeReverse {
+			nodes, err := deleteChainTx(tx, chains[i].ID)
+			if err != nil {
+				return affected, err
+			}
+			affected = append(affected, nodes...)
+			continue
+		}
 		var landingCount int64
 		if err := tx.Model(&models.ForwardLanding{}).Where("chain_id = ?", chains[i].ID).Count(&landingCount).Error; err != nil {
 			return affected, err

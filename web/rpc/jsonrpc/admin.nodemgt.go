@@ -2546,8 +2546,9 @@ func nodemgtNodeList(_ context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRp
 
 func nodemgtNodeUpsert(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	var p struct {
-		NodeUUID  string `json:"node_uuid"`
-		DialStack string `json:"dial_stack"`
+		NodeUUID  string    `json:"node_uuid"`
+		DialStack string    `json:"dial_stack"`
+		XrayDoH   *[]string `json:"xray_doh"`
 	}
 	if err := req.BindParams(&p); err != nil {
 		return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
@@ -2559,7 +2560,7 @@ func nodemgtNodeUpsert(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 		return nil, nodemgtErr(err)
 	}
 	st := nodemgtST()
-	row, err := st.UpsertNodeProfile(p.NodeUUID, p.DialStack)
+	row, err := st.UpsertNodeProfile(p.NodeUUID, p.DialStack, p.XrayDoH)
 	if err != nil {
 		return nil, nodemgtErr(err)
 	}

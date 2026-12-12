@@ -502,6 +502,20 @@ func (s *Store) UpsertInbound(row *models.Inbound) error {
 	if err := s.validateUserRoutesAgainstInbound(row); err != nil {
 		return err
 	}
+	if reverse, err := s.reverseChainForInbound(row.ID); err != nil {
+		return err
+	} else if reverse != nil {
+		current, err := s.GetInbound(row.ID)
+		if err != nil {
+			return err
+		}
+		if row.NodeUUID != current.NodeUUID {
+			return fmt.Errorf("%w: chain_reverse_in_use", ErrConflict)
+		}
+		if _, err := s.reverseDial(*row); err != nil {
+			return err
+		}
+	}
 	row.UpdatedAt = now()
 	if row.CreatedAt.IsZero() {
 		row.CreatedAt = row.UpdatedAt
@@ -559,6 +573,9 @@ func (s *Store) ListOutbounds(nodeUUID string) ([]models.Outbound, error) {
 }
 
 func reservedOutboundTag(name string) bool {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(name)), "nodemgt-reverse-") {
+		return true
+	}
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "direct", "block":
 		return true

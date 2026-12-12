@@ -1,11 +1,14 @@
 package store
 
 import (
+	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/nuomiiiii/lite/nodemgt/models"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -68,7 +71,7 @@ func (s *Store) ListNodeProfiles() ([]models.NodeProfile, error) {
 	return rows, nil
 }
 
-func (s *Store) UpsertNodeProfile(nodeUUID, dialStack string) (*models.NodeProfile, error) {
+func (s *Store) UpsertNodeProfile(nodeUUID, dialStack string, xrayDoH *[]string) (*models.NodeProfile, error) {
 	nodeUUID = strings.TrimSpace(nodeUUID)
 	if nodeUUID == "" {
 		return nil, ErrNotFound
@@ -78,8 +81,37 @@ func (s *Store) UpsertNodeProfile(nodeUUID, dialStack string) (*models.NodeProfi
 		DialStack: NormalizeDialStack(dialStack),
 		UpdatedAt: time.Now().UTC(),
 	}
-	if err := s.db.Save(&row).Error; err != nil {
+	columns := []string{"dial_stack", "updated_at"}
+	if xrayDoH != nil {
+		doh, err := normalizeXrayDoH(*xrayDoH)
+		if err != nil {
+			return nil, err
+		}
+		row.XrayDoH = doh
+		columns = append(columns, "xray_doh")
+	}
+	if err := s.db.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "node_uuid"}},
+		DoUpdates: clause.AssignmentColumns(columns),
+	}).Create(&row).Error; err != nil {
 		return nil, err
 	}
-	return &row, nil
+	return s.GetNodeProfile(nodeUUID)
+}
+
+func normalizeXrayDoH(endpoints []string) ([]string, error) {
+	var result []string
+	for _, endpoint := range endpoints {
+		raw := strings.TrimSpace(endpoint)
+		if raw == "" {
+			continue
+		}
+		parsed, err := url.Parse(raw)
+		if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "https+local") ||
+			parsed.Hostname() == "" || parsed.User != nil || parsed.Fragment != "" {
+			return nil, fmt.Errorf("%w: node_xray_doh_invalid", ErrInvalid)
+		}
+		result = append(result, parsed.String())
+	}
+	return result, nil
 }

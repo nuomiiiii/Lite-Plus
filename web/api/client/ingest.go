@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/nuomiiiii/lite/database/clients"
@@ -45,6 +46,7 @@ func ingestBasicInfo(uuid string, info map[string]interface{}, fallbackIP string
 }
 
 func ingestMCPCapability(uuid string, params v2.PullParams) {
+	clients.SetVLESSReverseCapability(uuid, slices.Contains(params.Capabilities, v2.CapabilityVLESSReverse))
 	full := false
 	firewall := false
 	protection := false

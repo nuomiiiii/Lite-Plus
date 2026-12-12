@@ -48,6 +48,7 @@ func DeleteClient(clientUuid string) error {
 		return err
 	}
 	deleted = true
+	reverseCapability.Delete(clientUuid)
 	if err := metricstore.ProcessPendingCleanupJobs(context.Background(), db); err != nil {
 		logger.Errorf("metricstore", "Client %s was deleted; metric cleanup remains queued: %v", clientUuid, err)
 	}
@@ -59,6 +60,56 @@ func DeleteClient(clientUuid string) error {
 		}
 	}
 	return tasks.ReloadReturnRouteSchedule()
+}
+
+var reverseCapability sync.Map
+
+func SetVLESSReverseCapability(uuid string, supported bool) {
+	uuid = strings.TrimSpace(uuid)
+	if uuid == "" {
+		return
+	}
+	if value, ok := reverseCapability.Load(uuid); ok {
+		if current, _ := value.(bool); current == supported {
+			return
+		}
+	}
+	if err := dbcore.Initialize(); err != nil {
+		logger.Errorf("nodemgt", "failed to record VLESS reverse capability for %s: %v", uuid, err)
+		reverseCapability.Store(uuid, supported)
+		return
+	}
+	db := dbcore.GetDBInstance()
+	if err := db.Model(&models.Client{}).Where("uuid = ?", uuid).Update("vless_reverse", supported).Error; err != nil {
+		logger.Errorf("nodemgt", "failed to record VLESS reverse capability for %s: %v", uuid, err)
+		reverseCapability.Store(uuid, supported)
+		return
+	}
+	reverseCapability.Store(uuid, supported)
+	patchCachedClient(db, uuid, func(c *models.Client) {
+		c.VLESSReverse = supported
+	})
+}
+
+func VLESSReverseSupported(uuid string) bool {
+	uuid = strings.TrimSpace(uuid)
+	if uuid == "" {
+		return false
+	}
+	if value, ok := reverseCapability.Load(uuid); ok {
+		supported, _ := value.(bool)
+		return supported
+	}
+	if err := dbcore.Initialize(); err != nil {
+		return false
+	}
+	var row models.Client
+	err := dbcore.GetDBInstance().Select("vless_reverse").Where("uuid = ?", uuid).Take(&row).Error
+	if err != nil {
+		return false
+	}
+	reverseCapability.Store(uuid, row.VLESSReverse)
+	return row.VLESSReverse
 }
 
 func deleteClient(db *gorm.DB, clientUuid string) (bool, error) {

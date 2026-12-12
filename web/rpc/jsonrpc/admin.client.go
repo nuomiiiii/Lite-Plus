@@ -174,6 +174,24 @@ func adminRemoveClient(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid or missing UUID", nil)
 	}
 	clientName := clients.DisplayName(params.UUID)
+	st := nodemgtST()
+	chains, err := st.ListChainViews(params.UUID)
+	if err != nil {
+		return nil, nodemgtErr(err)
+	}
+	var reversePeers []string
+	for _, chain := range chains {
+		if chain.Mode != "reverse" {
+			continue
+		}
+		if chain.HomeNodeUUID == params.UUID {
+			for _, source := range chain.Sources {
+				reversePeers = append(reversePeers, source.SourceNodeUUID)
+			}
+		} else {
+			reversePeers = append(reversePeers, chain.HomeNodeUUID)
+		}
+	}
 	metricstore.BlockEntityWrites(params.UUID)
 	firewall.ClearNode(params.UUID)
 	remote_api.CloseClientSessions(params.UUID)
@@ -182,6 +200,7 @@ func adminRemoveClient(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	if err := clients.DeleteClient(params.UUID); err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to delete client: "+err.Error(), nil)
 	}
+	nodemgtPushNodes(st, reversePeers...)
 	remote_api.CloseClientSessions(params.UUID)
 	agent_runtime.DeleteConnectedClients(params.UUID)
 	if err := d_notification.ReloadLoadNotificationSchedule(); err != nil {

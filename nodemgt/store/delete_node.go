@@ -23,6 +23,17 @@ func deleteNodeTx(tx *gorm.DB, nodeUUID string) error {
 	if !tx.Migrator().HasTable(&models.Inbound{}) {
 		return nil
 	}
+	if tx.Migrator().HasTable(&models.ForwardChain{}) && tx.Migrator().HasColumn(&models.ForwardChain{}, "HomeNodeUUID") {
+		var chainIDs []string
+		if err := tx.Model(&models.ForwardChain{}).Where("mode = ? AND home_node_uuid = ?", chainModeReverse, nodeUUID).Pluck("id", &chainIDs).Error; err != nil {
+			return err
+		}
+		for _, id := range chainIDs {
+			if _, err := deleteChainTx(tx, id); err != nil {
+				return err
+			}
+		}
+	}
 	var inboundIDs []string
 	if err := tx.Model(&models.Inbound{}).Where("node_uuid = ?", nodeUUID).Pluck("id", &inboundIDs).Error; err != nil {
 		return err
@@ -156,6 +167,17 @@ func purgeMissingNodesTx(tx *gorm.DB) error {
 	} {
 		if err := add(model); err != nil {
 			return err
+		}
+	}
+	if tx.Migrator().HasTable(&models.ForwardChain{}) && tx.Migrator().HasColumn(&models.ForwardChain{}, "HomeNodeUUID") {
+		var homes []string
+		if err := tx.Model(&models.ForwardChain{}).Where("mode = ?", chainModeReverse).Distinct("home_node_uuid").Pluck("home_node_uuid", &homes).Error; err != nil {
+			return err
+		}
+		for _, home := range homes {
+			if home != "" {
+				seen[home] = struct{}{}
+			}
 		}
 	}
 	for id := range seen {

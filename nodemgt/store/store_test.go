@@ -369,7 +369,7 @@ func TestDeleteNodeRemovesInboundOutboundUserAndCert(t *testing.T) {
 	_, _, err := st.IssueCredential(user.ID, "password", "s3cret", nil)
 	require.NoError(t, err)
 	require.NoError(t, st.UpsertCert(&models.Certificate{NodeUUID: "gone", Domain: "gone.example", Source: models.CertSourceFile, CertPath: "./a.crt", KeyPath: "./a.key"}))
-	_, err = st.UpsertNodeProfile("gone", "prefer_ipv4")
+	_, err = st.UpsertNodeProfile("gone", "prefer_ipv4", nil)
 	require.NoError(t, err)
 	require.NoError(t, st.DeleteNode("gone"))
 	goneIn, err := st.ListInbounds("gone")
@@ -1082,13 +1082,28 @@ func TestDeleteCertRejectsInboundReference(t *testing.T) {
 func TestNodeDialStackPersistsInSnapshot(t *testing.T) {
 	st := testDB(t)
 	require.Equal(t, DialStackDual, st.NodeDialStack("n1"))
-	row, err := st.UpsertNodeProfile("n1", "prefer_ipv6")
+	doh := []string{"https://dns.alidns.com/dns-query", "https+local://[2606:4700:4700::1111]/dns-query"}
+	row, err := st.UpsertNodeProfile("n1", "prefer_ipv6", &doh)
 	require.NoError(t, err)
 	require.Equal(t, DialStackPreferIPv6, row.DialStack)
 	require.Equal(t, DialStackPreferIPv6, st.NodeDialStack("n1"))
 	snap, err := st.NodeSnapshot("n1")
 	require.NoError(t, err)
 	require.Equal(t, DialStackPreferIPv6, snap["dial_stack"])
+	require.Equal(t, doh, snap["xray_doh"])
+	row, err = st.UpsertNodeProfile("n1", "ipv4", nil)
+	require.NoError(t, err)
+	require.Len(t, row.XrayDoH, 2)
+	invalid := []string{"http://dns.example/dns-query"}
+	_, err = st.UpsertNodeProfile("n1", "ipv4", &invalid)
+	require.ErrorIs(t, err, ErrInvalid)
+	clearDoH := []string{}
+	row, err = st.UpsertNodeProfile("n1", "ipv4", &clearDoH)
+	require.NoError(t, err)
+	require.Empty(t, row.XrayDoH)
+	snap, err = st.NodeSnapshot("n1")
+	require.NoError(t, err)
+	require.NotContains(t, snap, "xray_doh")
 	require.Equal(t, DialStackDual, st.NodeDialStack("missing"))
 }
 
