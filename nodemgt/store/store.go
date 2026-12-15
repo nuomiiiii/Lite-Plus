@@ -512,8 +512,10 @@ func (s *Store) UpsertInbound(row *models.Inbound) error {
 		if row.NodeUUID != current.NodeUUID {
 			return fmt.Errorf("%w: chain_reverse_in_use", ErrConflict)
 		}
-		if _, err := s.reverseDial(*row); err != nil {
-			return err
+		if row.Enabled {
+			if _, err := s.reverseDial(*row); err != nil {
+				return err
+			}
 		}
 	}
 	row.UpdatedAt = now()
@@ -2202,9 +2204,22 @@ func (s *Store) MarkCommandSent(operationID string) error {
 }
 
 func (s *Store) LatestCommands() ([]models.ControlCommand, error) {
+	return s.latestCommands("")
+}
+
+// LatestConfigCommands returns the most recent full snapshot per node even
+// when a later certificate or quota command has a different status.
+func (s *Store) LatestConfigCommands() ([]models.ControlCommand, error) {
+	return s.latestCommands("applyConfig")
+}
+
+func (s *Store) latestCommands(kind string) ([]models.ControlCommand, error) {
 	var rows []models.ControlCommand
 	subQuery := s.db.Table("nodemgt_control_commands").
 		Select("id, ROW_NUMBER() OVER (PARTITION BY node_uuid ORDER BY created_at DESC, rowid DESC) AS rn")
+	if kind != "" {
+		subQuery = subQuery.Where("kind = ?", kind)
+	}
 	err := s.db.Omit("PayloadJSON").
 		Where("id IN (?)", s.db.Table("(?) AS ranked", subQuery).Select("id").Where("rn = 1")).
 		Order("created_at DESC, rowid DESC").
