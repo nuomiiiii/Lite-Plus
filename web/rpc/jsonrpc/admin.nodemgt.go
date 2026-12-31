@@ -2237,8 +2237,9 @@ func nodemgtSubPreview(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 
 func nodemgtControlStatus(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	var p struct {
-		NodeUUID    string `json:"node_uuid"`
-		OperationID string `json:"operation_id"`
+		NodeUUID      string `json:"node_uuid"`
+		OperationID   string `json:"operation_id"`
+		IncludeConfig bool   `json:"include_config"`
 	}
 	_ = req.BindParams(&p)
 	st := nodemgtST()
@@ -2263,9 +2264,26 @@ func nodemgtControlStatus(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc
 	if err != nil {
 		return nil, nodemgtErr(err)
 	}
+	// Keep the list's existing one-row-per-node contract. A different
+	// operation can finish after applyConfig without changing its result.
+	var configs map[string]models.ControlCommand
+	if p.IncludeConfig {
+		latest, err := st.LatestConfigCommands()
+		if err != nil {
+			return nil, nodemgtErr(err)
+		}
+		configs = make(map[string]models.ControlCommand, len(latest))
+		for _, cmd := range latest {
+			configs[cmd.NodeUUID] = cmd
+		}
+	}
 	out := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, nodemgtCommandView(row))
+		view := nodemgtCommandView(row)
+		if config, ok := configs[row.NodeUUID]; ok && row.Kind != "applyConfig" {
+			view["latest_config"] = nodemgtCommandView(config)
+		}
+		out = append(out, view)
 	}
 	return out, nil
 }

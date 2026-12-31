@@ -3,6 +3,7 @@ package store
 import (
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -90,10 +91,33 @@ func (s *Store) UpsertNodeProfile(nodeUUID, dialStack string, xrayDoH *[]string)
 		row.XrayDoH = doh
 		columns = append(columns, "xray_doh")
 	}
-	if err := s.db.Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "node_uuid"}},
-		DoUpdates: clause.AssignmentColumns(columns),
-	}).Create(&row).Error; err != nil {
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		before, err := New(tx).GetNodeProfile(nodeUUID)
+		if err == ErrNotFound {
+			before = &models.NodeProfile{DialStack: DialStackDual}
+		} else if err != nil {
+			return err
+		}
+		if err := tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "node_uuid"}},
+			DoUpdates: clause.AssignmentColumns(columns),
+		}).Create(&row).Error; err != nil {
+			return err
+		}
+		if NormalizeDialStack(before.DialStack) == row.DialStack && (xrayDoH == nil || slices.Equal(before.XrayDoH, row.XrayDoH)) {
+			return nil
+		}
+		// Invalidate results and in-flight probes together. The entry did not
+		// change, so keep the chain timestamp used for its delivery status.
+		return tx.Model(&models.ForwardChain{}).
+			Where("mode = ? AND home_node_uuid = ?", chainModeReverse, nodeUUID).
+			UpdateColumns(map[string]any{
+				"revision":         gorm.Expr("revision + 1"),
+				"reverse_probe_ok": nil, "reverse_probe_exit_ip": nil, "reverse_probe_error": nil,
+				"reverse_probe_latency_ms": nil, "reverse_probe_checked_at": nil,
+			}).Error
+	})
+	if err != nil {
 		return nil, err
 	}
 	return s.GetNodeProfile(nodeUUID)

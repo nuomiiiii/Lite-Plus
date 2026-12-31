@@ -50,9 +50,6 @@ func (s *Store) upsertReverseChain(in ChainUpsert) (*ChainView, []string, error)
 		if source.NodeUUID == home {
 			return fmt.Errorf("%w: chain_reverse_endpoints", ErrInvalid)
 		}
-		if _, err := st.reverseDial(*source); err != nil {
-			return err
-		}
 		row := &models.ForwardChain{Mode: chainModeReverse, Strategy: chainStrategyNone, Enabled: true}
 		if id != "" {
 			row, err = st.getChain(id)
@@ -78,6 +75,13 @@ func (s *Store) upsertReverseChain(in ChainUpsert) (*ChainView, []string, error)
 				return fmt.Errorf("%w: chain_reverse_in_use", ErrConflict)
 			}
 			if err := st.inboundHasManualForwarding(source.ID); err != nil {
+				return err
+			}
+		}
+		// Losing the advertised address must not prevent shutting down an
+		// existing link. Still validate new links, endpoint changes and enables.
+		if id == "" || row.HomeNodeUUID != home || in.Enabled == nil || *in.Enabled {
+			if _, err := st.reverseDial(*source); err != nil {
 				return err
 			}
 		}
@@ -123,6 +127,7 @@ func (s *Store) SaveReverseProbe(chain *ChainView, source *models.Inbound, probe
 		Where("id = ? AND updated_at = ?", source.ID, source.UpdatedAt)
 	res := s.db.Model(&models.ForwardChain{}).
 		Where("id = ? AND mode = ? AND enabled = ? AND updated_at = ?", chain.ID, chainModeReverse, true, chain.UpdatedAt).
+		Where("revision = ?", chain.Revision).
 		Where("EXISTS (?)", currentSource).
 		Where("reverse_probe_checked_at IS NULL OR reverse_probe_checked_at <= ?", probe.CheckedAt).
 		UpdateColumns(map[string]any{
