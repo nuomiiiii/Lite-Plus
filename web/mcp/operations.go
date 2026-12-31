@@ -268,7 +268,7 @@ func CompleteOperation(taskID, agentUUID string, params v2.TaskResultParams) boo
 			raw = raw[:maxTransientOutputBytes]
 			truncated = true
 		}
-		storeTransientOutput(op.ID, raw, truncated, now)
+		storeTransientOutput(op.ID, raw, truncated, time.Now().UTC())
 		if truncated {
 			output = `{"omitted":true,"truncated":true}`
 		} else {

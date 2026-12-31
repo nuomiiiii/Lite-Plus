@@ -47,6 +47,8 @@ func TestMCPNodemgtEnforcesLeaseNodeAuthorization(t *testing.T) {
 	}
 	if err := db.AutoMigrate(
 		&nmmodels.Inbound{},
+		&nmmodels.ForwardChain{},
+		&nmmodels.ForwardLink{},
 		&nmmodels.Outbound{},
 		&nmmodels.Route{},
 		&nmmodels.Plan{},
@@ -129,6 +131,8 @@ func TestMCPNodemgtRedactsSecretsAndPayloads(t *testing.T) {
 	}
 	if err := db.AutoMigrate(
 		&nmmodels.Inbound{},
+		&nmmodels.ForwardChain{},
+		&nmmodels.ForwardLink{},
 		&nmmodels.Outbound{},
 		&nmmodels.Subscription{},
 		&nmmodels.ControlCommand{},
