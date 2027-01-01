@@ -12,8 +12,9 @@ const (
 
 	usageDedupRetention      = 24 * time.Hour
 	finishedCommandRetention = 7 * 24 * time.Hour
-	retentionCleanupBatch    = 5000
 )
+
+var retentionCleanupBatch = 5000
 
 func (s *Store) CleanupExpired(now time.Time) error {
 	if err := s.cleanupUsageLedger(now); err != nil {
@@ -57,26 +58,79 @@ func (s *Store) cleanupUsageLedger(at time.Time) error {
 }
 
 func (s *Store) cleanupFinishedCommands(at time.Time) error {
-	finished := []string{models.CmdApplied, models.CmdFailed, models.CmdSuperseded}
+	// Literal status predicates let SQLite's prepare-time planner use the partial
+	// indexes idx_nodemgt_cmd_finished_nonempty_payload,
+	// idx_nodemgt_cmd_applycfg_node_created, and idx_nodemgt_cmd_finished_updated.
 	if err := s.db.Model(&models.ControlCommand{}).
-		Where("status IN ? AND payload_json <> ?", finished, "").
+		Where("status IN ('applied', 'failed', 'superseded') AND payload_json <> ''").
 		UpdateColumn("payload_json", "").Error; err != nil {
 		return err
 	}
+	// Preserve each node's latest command and latest non-superseded applyConfig
+	// command so stable nodes never revert to "not_started" after 7 days.
+	// Compute preserved IDs once before the batch delete loop instead of
+	// repeating two full-table window subqueries on every batch iteration.
+	preserveSet := map[string]struct{}{}
+	latestAnySub := s.db.Table("nodemgt_control_commands").
+		Select("id, ROW_NUMBER() OVER (PARTITION BY node_uuid ORDER BY created_at DESC, rowid DESC) AS rn")
+	var latestAny []string
+	if err := s.db.Table("(?) AS latest_any", latestAnySub).Where("rn = 1").Pluck("id", &latestAny).Error; err != nil {
+		return err
+	}
+	for _, id := range latestAny {
+		preserveSet[id] = struct{}{}
+	}
+
+	latestCfgSub := s.db.Table("nodemgt_control_commands").
+		Select("id, ROW_NUMBER() OVER (PARTITION BY node_uuid ORDER BY created_at DESC, rowid DESC) AS rn").
+		Where("kind = 'applyConfig' AND status <> 'superseded'")
+	var latestCfg []string
+	if err := s.db.Table("(?) AS latest_cfg", latestCfgSub).Where("rn = 1").Pluck("id", &latestCfg).Error; err != nil {
+		return err
+	}
+	for _, id := range latestCfg {
+		preserveSet[id] = struct{}{}
+	}
+
 	cutoff := at.UTC().Add(-finishedCommandRetention)
+	type cmdCursorRow struct {
+		ID        string `gorm:"column:id"`
+		UpdatedAt string `gorm:"column:updated_at"`
+	}
+	var lastUpdatedAt string
+	var lastID string
 	for {
-		var ids []string
-		if err := s.db.Model(&models.ControlCommand{}).
-			Where("status IN ? AND updated_at < ?", finished, cutoff).
-			Limit(retentionCleanupBatch).
-			Pluck("id", &ids).Error; err != nil {
+		var rows []cmdCursorRow
+		q := s.db.Model(&models.ControlCommand{}).
+			Select("id, CAST(updated_at AS TEXT) AS updated_at").
+			Where("status IN ('applied', 'failed', 'superseded') AND updated_at < ?", cutoff).
+			Order("updated_at ASC, id ASC").
+			Limit(retentionCleanupBatch)
+		if lastID != "" {
+			q = q.Where("(updated_at, id) > (?, ?)", lastUpdatedAt, lastID)
+		}
+		if err := q.Find(&rows).Error; err != nil {
 			return err
 		}
-		if len(ids) == 0 {
+		if len(rows) == 0 {
 			return nil
 		}
-		if err := s.db.Where("id IN ?", ids).Delete(&models.ControlCommand{}).Error; err != nil {
-			return err
+		last := rows[len(rows)-1]
+		lastUpdatedAt = last.UpdatedAt
+		lastID = last.ID
+		del := make([]string, 0, len(rows))
+		for _, r := range rows {
+			if _, keep := preserveSet[r.ID]; !keep {
+				del = append(del, r.ID)
+			}
+		}
+		if len(del) > 0 {
+			if err := s.db.Where("id IN ?", del).Delete(&models.ControlCommand{}).Error; err != nil {
+				return err
+			}
+		}
+		if len(rows) < retentionCleanupBatch {
+			return nil
 		}
 	}
 }

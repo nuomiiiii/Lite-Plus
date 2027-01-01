@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -51,6 +52,7 @@ func init() {
 	reg("nodemgt.chain.test", nodemgtChainTest, "Test connectivity of a nodemgt forward chain")
 	reg("nodemgt.user.list", nodemgtUserList, "List node users")
 	reg("nodemgt.user.upsert", nodemgtUserUpsert, "Create or update a node user")
+	reg("nodemgt.user.reorder", nodemgtUserReorder, "Reorder node users for user and subscription lists")
 	reg("nodemgt.user.delete", nodemgtUserDelete, "Delete a node user")
 	reg("nodemgt.user.setStatus", nodemgtUserSetStatus, "Enable, disable, or expire a node user")
 	reg("nodemgt.user.clearIPs", nodemgtUserClearIPs, "Clear recorded client IPs for a node user")
@@ -87,7 +89,9 @@ func init() {
 	reg("nodemgt.node.upsert", nodemgtNodeUpsert, "Save a node's outbound IP stack")
 }
 
-func nodemgtST() *store.Store { return store.New(dbcore.GetDBInstance()) }
+func nodemgtST() *store.Store {
+	return store.NewWithReadDBResolver(dbcore.GetDBInstance(), dbcore.GetReadDBInstance)
+}
 
 func nodemgtOps() *ops.Service { return ops.New(nodemgtST()) }
 
@@ -184,7 +188,7 @@ func pushNodemgtPending(nodeUUIDs []string) {
 			logger.Errorf("nodemgt", "push pending: %v", rec)
 		}
 	}()
-	st := store.New(dbcore.GetDBInstance())
+	st := nodemgtST()
 	for _, id := range nodeUUIDs {
 		if err := control.EnqueueApplyConfig(st, id); err != nil {
 			logger.Warnf("nodemgt", "enqueue apply %s: %v", id, err)
@@ -238,6 +242,7 @@ func nodemgtCommandView(cmd models.ControlCommand) map[string]any {
 func preloadFirewallLinkedMap(rows []models.Inbound) map[string]bool {
 	linked := map[string]bool{}
 	seenNodes := map[string]struct{}{}
+	nodeUUIDs := make([]string, 0, len(rows))
 	for _, r := range rows {
 		nodeUUID := strings.TrimSpace(r.NodeUUID)
 		if nodeUUID == "" {
@@ -247,11 +252,17 @@ func preloadFirewallLinkedMap(rows []models.Inbound) map[string]bool {
 			continue
 		}
 		seenNodes[nodeUUID] = struct{}{}
-		fwRow, err := fwstore.Get(nodeUUID)
-		if err != nil || fwRow == nil {
-			continue
-		}
-		for _, rule := range fwstore.IntentFromRow(fwRow).Rules {
+		nodeUUIDs = append(nodeUUIDs, nodeUUID)
+	}
+	if len(nodeUUIDs) == 0 {
+		return linked
+	}
+	rulesByNode, err := fwstore.GetRulesByClients(nodeUUIDs)
+	if err != nil {
+		return linked
+	}
+	for nodeUUID, rules := range rulesByNode {
+		for _, rule := range rules {
 			if rule.Origin == v2.FirewallOriginInbound && rule.InboundID != "" {
 				linked[nodeUUID+"\x00"+rule.InboundID] = true
 			}
@@ -600,6 +611,8 @@ func nodemgtInboundUpsert(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 		Enabled:      enabled,
 	}
 	wasLinked := existing != nil && firewall.InboundLinked(existing.NodeUUID, existing.ID)
+	movedNode := existing != nil && strings.TrimSpace(existing.NodeUUID) != strings.TrimSpace(row.NodeUUID)
+	unlinkOldNode := wasLinked && movedNode
 	op := firewall.PlannedInboundFirewallOp(wasLinked, p.FirewallAllow, existing, row, cfg)
 	if strings.TrimSpace(row.NodeUUID) != "" {
 		if host, hostErr := clients.GetClientByUUID(row.NodeUUID); hostErr == nil {
@@ -608,9 +621,16 @@ func nodemgtInboundUpsert(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 			}
 		}
 	}
+	if op == firewall.InboundFirewallLink {
+		if err := firewall.CheckInboundManualDenyConflict(row.NodeUUID, row, cfg); err != nil {
+			return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
+		}
+	}
 	var expires time.Time
 	var grantEpoch uint64
 	var grantMeta *rpc.ContextMeta
+	needOldRemoteUnlink := unlinkOldNode && firewall.EnsureApplyAllowed(existing.NodeUUID) == nil
+	needNewRemote := false
 	if op != firewall.InboundFirewallNone {
 		_, clientErr := clients.GetClientByUUID(row.NodeUUID)
 		nodePresent := clientErr == nil
@@ -618,38 +638,58 @@ func nodemgtInboundUpsert(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 			if err := firewall.EnsureApplyAllowed(row.NodeUUID); err != nil {
 				return nil, rpc.MakeError(rpc.PermissionDenied, err.Error(), nil)
 			}
+			needNewRemote = true
+		} else if nodePresent && !(op == firewall.InboundFirewallUnlink && movedNode) && firewall.EnsureApplyAllowed(row.NodeUUID) == nil {
+			needNewRemote = true
 		}
-		if nodePresent {
-			meta, rpcErr := scheduledExecActor(ctx)
-			if rpcErr != nil {
-				return nil, rpcErr
-			}
-			grantMeta = meta
-			expires, grantEpoch, rpcErr = consumeScheduledExecGrant(meta, p.Grant, p.PageID)
-			if rpcErr != nil {
-				return nil, rpcErr
-			}
+	}
+	if needNewRemote || needOldRemoteUnlink {
+		meta, rpcErr := scheduledExecActor(ctx)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		grantMeta = meta
+		expires, grantEpoch, rpcErr = consumeScheduledExecGrant(meta, p.Grant, p.PageID)
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
 	}
 	if err := st.UpsertInbound(&row); err != nil {
 		return nil, nodemgtErr(err)
 	}
 	_ = nodemgtAudit(ctx, st, "nodemgt.inbound.upsert", row.ID, row.Name)
+	var fwErr error
+	if unlinkOldNode {
+		if needOldRemoteUnlink {
+			fwErr = firewall.UnlinkInbound(existing.NodeUUID, existing.ID)
+		} else {
+			fwErr = firewall.DropInboundRulesLocal(existing.NodeUUID, existing.ID)
+		}
+	}
 	switch op {
 	case firewall.InboundFirewallLink:
-		if err := firewall.LinkInbound(row.NodeUUID, row); err != nil {
-			return nil, nodemgtErr(err)
+		if fwErr == nil || movedNode {
+			if linkErr := firewall.LinkInbound(row.NodeUUID, row); linkErr != nil {
+				fwErr = errors.Join(fwErr, linkErr)
+			}
 		}
 	case firewall.InboundFirewallUnlink:
-		if err := firewall.UnlinkInbound(row.NodeUUID, row.ID); err != nil {
-			return nil, nodemgtErr(err)
+		if fwErr == nil && !movedNode {
+			fwErr = firewall.UnlinkInbound(row.NodeUUID, row.ID)
 		}
 	}
 	chainNodes, syncErr := st.SyncChainsForLanding(row.ID)
+	pushTargets := append([]string{row.NodeUUID}, chainNodes...)
+	if movedNode {
+		pushTargets = append(pushTargets, existing.NodeUUID)
+	}
+	nodemgtPushNodes(st, pushTargets...)
+	if fwErr != nil {
+		return nil, nodemgtErr(fwErr)
+	}
 	if syncErr != nil {
 		return nil, nodemgtErr(syncErr)
 	}
-	nodemgtPushNodes(st, append([]string{row.NodeUUID}, chainNodes...)...)
 	view := inboundView(row)
 	if grantMeta != nil {
 		return grantPayload(grantMeta.Principal.UserUUID, grantMeta.SessionToken, p.PageID, expires, grantEpoch, view), nil
@@ -745,8 +785,8 @@ func nodemgtInboundDelete(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 	var grantEpoch uint64
 	var grantMeta *rpc.ContextMeta
 	if firewall.InboundLinked(row.NodeUUID, row.ID) {
-		if _, err := clients.GetClientByUUID(row.NodeUUID); err != nil {
-			if err := firewall.UnlinkInbound(row.NodeUUID, row.ID); err != nil {
+		if _, err := clients.GetClientByUUID(row.NodeUUID); err != nil || firewall.EnsureApplyAllowed(row.NodeUUID) != nil {
+			if err := firewall.DropInboundRulesLocal(row.NodeUUID, row.ID); err != nil {
 				return nil, nodemgtErr(err)
 			}
 		} else {
@@ -1225,7 +1265,7 @@ func pushNodemgtPendingOnly(nodeUUIDs []string) {
 			logger.Errorf("nodemgt", "push pending: %v", rec)
 		}
 	}()
-	st := store.New(dbcore.GetDBInstance())
+	st := nodemgtST()
 	for _, id := range nodeUUIDs {
 		if err := control.PushPending(st, id); err != nil {
 			logger.Warnf("nodemgt", "push pending %s: %v", id, err)
@@ -1278,13 +1318,54 @@ func parseOptionalJSONTime(raw json.RawMessage) (*time.Time, bool, error) {
 	return &at, true, nil
 }
 
+func parseOptionalJSONFloat(raw json.RawMessage) (*float64, bool, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return nil, false, nil
+	}
+	if trimmed == "null" {
+		return nil, true, nil
+	}
+	var v float64
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil, false, err
+	}
+	return &v, true, nil
+}
+
+func nodemgtUserReorder(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	var p struct {
+		IDs []string `json:"ids"`
+	}
+	if err := req.BindParams(&p); err != nil {
+		return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
+	}
+	if len(p.IDs) == 0 {
+		return nil, rpc.MakeError(rpc.InvalidParams, "ids required", nil)
+	}
+	if len(p.IDs) > 10000 {
+		return nil, rpc.MakeError(rpc.InvalidParams, "too many ids", nil)
+	}
+	st := nodemgtST()
+	if err := st.ReorderUsers(p.IDs); err != nil {
+		return nil, nodemgtErr(err)
+	}
+	_ = nodemgtAudit(ctx, st, "nodemgt.user.reorder", "nodemgt", "")
+	rows, err := st.ListUserViews("")
+	if err != nil {
+		return nil, nodemgtErr(err)
+	}
+	return rows, nil
+}
+
 func nodemgtUserUpsert(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	var p struct {
 		models.NodeUser
-		ExpiresAt  json.RawMessage         `json:"expires_at"`
-		InboundIDs []string                `json:"inbound_ids"`
-		PlanID     string                  `json:"plan_id"`
-		ExtraLinks *[]models.UserExtraLink `json:"extra_links"`
+		ExpiresAt         json.RawMessage         `json:"expires_at"`
+		TrafficMultiplier json.RawMessage         `json:"traffic_multiplier"`
+		InboundIDs        []string                `json:"inbound_ids"`
+		PlanID            string                  `json:"plan_id"`
+		ExtraLinks        *[]models.UserExtraLink `json:"extra_links"`
 	}
 	if err := req.BindParams(&p); err != nil {
 		return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
@@ -1297,12 +1378,20 @@ func nodemgtUserUpsert(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InvalidParams, "invalid expires_at", nil)
 	}
+	rawMult, multSet, err := parseOptionalJSONFloat(p.TrafficMultiplier)
+	if err != nil {
+		return nil, rpc.MakeError(rpc.InvalidParams, "invalid traffic_multiplier", nil)
+	}
+	if multSet {
+		p.NodeUser.TrafficMultiplier = rawMult
+	}
 	db := dbcore.GetDBInstance()
+	readSt := nodemgtST()
 	isNew := strings.TrimSpace(p.ID) == ""
-	before, _ := store.New(db).NodeIDsForUser(p.ID)
+	before, _ := readSt.NodeIDsForUser(p.ID)
 	hadPlan := false
 	if !isNew {
-		if asg, err := store.New(db).ListAssignments(p.ID); err == nil {
+		if asg, err := readSt.ListAssignments(p.ID); err == nil {
 			hadPlan = len(asg) > 0
 		}
 	}
@@ -1329,7 +1418,7 @@ func nodemgtUserUpsert(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 				p.RateLimitBps = plan.RateLimitBps
 			}
 		}
-		if err := st.SaveUserProfile(&p.NodeUser); err != nil {
+		if err := st.SaveUserProfileWithMultiplier(&p.NodeUser, multSet); err != nil {
 			return err
 		}
 		if err := st.ReplaceGrants(p.ID, p.InboundIDs); err != nil {
@@ -1377,7 +1466,7 @@ func nodemgtUserUpsert(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 		return nil, nodemgtErr(txErr)
 	}
 	_ = nodemgtAudit(ctx, nodemgtST(), "nodemgt.user.upsert", p.ID, p.Username)
-	st := store.New(db)
+	st := nodemgtST()
 	after, _ := st.NodeIDsForUser(p.ID)
 	nodemgtPushNodes(st, append(append([]string{}, before...), after...)...)
 	view, err := st.GetUserView(p.ID)
@@ -1799,7 +1888,7 @@ func issueRootCertAsync(id string, testCA bool) {
 			logger.Errorf("nodemgt", "root cert issue: %v", rec)
 		}
 	}()
-	st := store.New(dbcore.GetDBInstance())
+	st := nodemgtST()
 	row, err := st.GetRootCert(id)
 	if err != nil {
 		return
@@ -2086,12 +2175,14 @@ func nodemgtSubList(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonR
 		hasSub[r.UserID] = true
 	}
 	byUser := make(map[string]models.NodeUser, len(users))
+	userOrder := make(map[string]int, len(users))
 	createdAny := false
-	for _, user := range users {
+	for idx, user := range users {
 		if models.IsRelayUser(user.Kind, user.Username) {
 			continue
 		}
 		byUser[user.ID] = user
+		userOrder[user.ID] = idx
 		if !hasSub[user.ID] {
 			if _, err := st.EnsureSubscription(user.ID); err != nil {
 				return nil, nodemgtErr(err)
@@ -2106,6 +2197,17 @@ func nodemgtSubList(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonR
 			return nil, nodemgtErr(err)
 		}
 	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		oi, okI := userOrder[rows[i].UserID]
+		oj, okJ := userOrder[rows[j].UserID]
+		if okI && okJ && oi != oj {
+			return oi < oj
+		}
+		if okI != okJ {
+			return okI
+		}
+		return rows[i].CreatedAt.Before(rows[j].CreatedAt)
+	})
 	cfg, err := subhttp.LoadConfig(st)
 	if err != nil {
 		return nil, nodemgtErr(err)
@@ -2201,21 +2303,14 @@ func nodemgtSubPreview(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	}
 	_ = req.BindParams(&p)
 	st := nodemgtST()
-	var row models.Subscription
-	list, err := st.ListSubscriptions()
+	if strings.TrimSpace(p.ID) == "" {
+		return nil, nodemgtErr(store.ErrNotFound)
+	}
+	row, err := st.GetSubscription(p.ID)
 	if err != nil {
 		return nil, nodemgtErr(err)
 	}
-	for i := range list {
-		if list[i].ID == p.ID {
-			row = list[i]
-			break
-		}
-	}
-	if row.ID == "" {
-		return nil, nodemgtErr(store.ErrNotFound)
-	}
-	doc, err := subhttp.Generate(st, row, subhttp.GenerateRequest{Target: p.Target, Format: p.Format, UserAgent: p.UserAgent})
+	doc, err := subhttp.Generate(st, *row, subhttp.GenerateRequest{Target: p.Target, Format: p.Format, UserAgent: p.UserAgent})
 	if err != nil {
 		return nil, nodemgtErr(err)
 	}
@@ -2253,7 +2348,13 @@ func nodemgtControlStatus(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc
 	if strings.TrimSpace(p.NodeUUID) != "" {
 		cmd, err := st.LatestCommandForNode(p.NodeUUID)
 		if err == nil && cmd != nil {
-			return nodemgtCommandView(*cmd), nil
+			view := nodemgtCommandView(*cmd)
+			if p.IncludeConfig && (cmd.Kind != "applyConfig" || cmd.Status == models.CmdSuperseded) {
+				if cfgCmd, cfgErr := st.LatestConfigCommandForNode(p.NodeUUID); cfgErr == nil && cfgCmd != nil {
+					view["latest_config"] = nodemgtCommandView(*cfgCmd)
+				}
+			}
+			return view, nil
 		}
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return nil, nodemgtErr(err)
@@ -2280,7 +2381,7 @@ func nodemgtControlStatus(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc
 	out := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
 		view := nodemgtCommandView(row)
-		if config, ok := configs[row.NodeUUID]; ok && row.Kind != "applyConfig" {
+		if config, ok := configs[row.NodeUUID]; ok && (row.Kind != "applyConfig" || row.Status == models.CmdSuperseded) {
 			view["latest_config"] = nodemgtCommandView(config)
 		}
 		out = append(out, view)
@@ -2309,16 +2410,24 @@ func nodemgtDiagStatus(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.Js
 	if err != nil {
 		return nil, nodemgtErr(err)
 	}
-	latest, err := st.LatestCommands()
-	if err != nil {
-		return nil, nodemgtErr(err)
-	}
-	commands := make([]map[string]any, 0, len(latest))
-	for _, cmd := range latest {
-		if p.NodeUUID != "" && cmd.NodeUUID != p.NodeUUID {
-			continue
+	var commands []map[string]any
+	if strings.TrimSpace(p.NodeUUID) != "" {
+		if cmd, err := st.LatestCommandForNode(p.NodeUUID); err == nil && cmd != nil {
+			commands = []map[string]any{nodemgtCommandView(*cmd)}
+		} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return nil, nodemgtErr(err)
+		} else {
+			commands = []map[string]any{}
 		}
-		commands = append(commands, nodemgtCommandView(cmd))
+	} else {
+		latest, err := st.LatestCommands()
+		if err != nil {
+			return nil, nodemgtErr(err)
+		}
+		commands = make([]map[string]any, 0, len(latest))
+		for _, cmd := range latest {
+			commands = append(commands, nodemgtCommandView(cmd))
+		}
 	}
 	pendingViews := make([]map[string]any, 0, len(pending))
 	for _, cmd := range pending {
@@ -2329,7 +2438,7 @@ func nodemgtDiagStatus(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.Js
 		"commands":         commands,
 		"cores":            []string{models.CoreXray, models.CoreSingBox},
 		"xray_version":     "v26.6.27",
-		"singbox_version":  "v1.14.3",
+		"singbox_version":  "v1.14.13",
 	}, nil
 }
 
@@ -2591,9 +2700,10 @@ func nodemgtNodeList(_ context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRp
 
 func nodemgtNodeUpsert(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	var p struct {
-		NodeUUID  string    `json:"node_uuid"`
-		DialStack string    `json:"dial_stack"`
-		XrayDoH   *[]string `json:"xray_doh"`
+		NodeUUID          string          `json:"node_uuid"`
+		DialStack         string          `json:"dial_stack"`
+		XrayDoH           *[]string       `json:"xray_doh"`
+		TrafficMultiplier json.RawMessage `json:"traffic_multiplier"`
 	}
 	if err := req.BindParams(&p); err != nil {
 		return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
@@ -2604,12 +2714,19 @@ func nodemgtNodeUpsert(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	if _, err := clients.GetClientByUUID(p.NodeUUID); err != nil {
 		return nil, nodemgtErr(err)
 	}
+	rawMult, multSet, err := parseOptionalJSONFloat(p.TrafficMultiplier)
+	if err != nil {
+		return nil, rpc.MakeError(rpc.InvalidParams, "invalid traffic_multiplier", nil)
+	}
 	st := nodemgtST()
-	row, err := st.UpsertNodeProfile(p.NodeUUID, p.DialStack, p.XrayDoH)
+	row, err := st.UpsertNodeProfileWithMultiplier(p.NodeUUID, p.DialStack, p.XrayDoH, rawMult, multSet)
 	if err != nil {
 		return nil, nodemgtErr(err)
 	}
-	_ = nodemgtAudit(ctx, st, "nodemgt.node.upsert", p.NodeUUID, clients.DisplayName(p.NodeUUID), map[string]string{"stack": row.DialStack})
+	_ = nodemgtAudit(ctx, st, "nodemgt.node.upsert", p.NodeUUID, clients.DisplayName(p.NodeUUID), map[string]string{
+		"stack":              row.DialStack,
+		"traffic_multiplier": strconv.FormatFloat(models.EffectiveTrafficMultiplier(row.TrafficMultiplier), 'f', -1, 64),
+	})
 	nodemgtPush(st, p.NodeUUID)
 	return row, nil
 }

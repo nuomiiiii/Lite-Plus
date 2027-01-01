@@ -15,6 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/nuomiiiii/lite/cmd/flags"
+	"github.com/nuomiiiii/lite/database/auditlog"
 	"github.com/nuomiiiii/lite/database/dbcore"
 	"github.com/nuomiiiii/lite/database/metricstore"
 	"github.com/nuomiiiii/lite/utils/instancekey"
@@ -46,8 +47,19 @@ var configOnlyEmptyTables = []string{
 	"traffic_daily_ledgers",
 	"traffic_calibration_adjustments",
 	"traffic_cycle_first_days",
+	"traffic_reminder_states",
 	"return_route_events",
 	"return_route_statuses",
+	"return_route_probe_samples",
+	"return_route_reachability_statuses",
+	"mcp_tokens",
+	"mcp_leases",
+	"mcp_operations",
+	"mcp_authorization_requests",
+	"scheduled_exec_runs",
+	"load_notification_states",
+	"alert_silences",
+	"metric_cleanup_jobs",
 }
 
 type configOnlyRuntimeReset struct {
@@ -59,16 +71,24 @@ var configOnlyRuntimeResets = []configOnlyRuntimeReset{
 	{table: "offline_notifications", assignments: map[string]string{"last_notified": "NULL"}},
 	{table: "load_notifications", assignments: map[string]string{"last_notified": "NULL"}},
 	{table: "ping_loss_notifications", assignments: map[string]string{
-		"last_notified": "NULL",
-		"alert_active":  "0",
+		"last_notified":                  "NULL",
+		"alert_active":                   "0",
+		"loss_incident_notified":         "0",
+		"latency_alert_state":            "'normal'",
+		"latency_incident_notified":      "0",
+		"latency_active_since":           "NULL",
+		"latency_last_notified":          "NULL",
+		"latency_last_evaluated_at":      "NULL",
+		"latency_latest_average_ms":      "0",
+		"latency_successful_samples":     "0",
+		"adaptive_baseline_ms":           "NULL",
+		"adaptive_baseline_status":       "'warming'",
+		"adaptive_baseline_sample_count": "0",
+		"adaptive_baseline_updated_at":   "NULL",
+		"adaptive_baseline_resume_at":    "NULL",
+		"adaptive_baseline_fingerprint":  "''",
+		"adaptive_baseline_started_at":   "NULL",
 	}},
-}
-
-var legacyMonitoringTables = map[string]struct{}{
-	"records":           {},
-	"records_long_term": {},
-	"gpu_records":       {},
-	"ping_records":      {},
 }
 
 func parseBackupScope(raw string) (backupScope, error) {
@@ -268,6 +288,11 @@ func sanitizeConfigSnapshot(ctx context.Context, path string, scope backupScope)
 		return err
 	}
 	if scope == backupScopeConfig {
+		if objects["configs"] == "table" {
+			if _, err := db.ExecContext(ctx, `DELETE FROM configs WHERE key IN ('tempory_share_token', 'tempory_share_token_expire_at')`); err != nil {
+				return fmt.Errorf("remove temporary share token from configs: %w", err)
+			}
+		}
 		for _, table := range configOnlyEmptyTables {
 			if objects[table] != "table" {
 				continue
@@ -299,8 +324,7 @@ func sanitizeConfigSnapshot(ctx context.Context, path string, scope backupScope)
 			}
 		}
 		for name, objectType := range objects {
-			_, legacy := legacyMonitoringTables[name]
-			if !legacy && !strings.HasPrefix(name, "metric_") {
+			if !strings.HasPrefix(name, "metric_") {
 				continue
 			}
 			if objectType != "table" && objectType != "view" {
@@ -398,6 +422,7 @@ func buildBackupArchive(path, contentDir string, scope backupScope, now time.Tim
 // monitoring history) or a configuration-only package for restoring this
 // Lite instance. Exported archives are not intended for upstream Komari.
 func DownloadBackup(c *gin.Context) {
+	c.Header("Cache-Control", "no-store, private")
 	scope, err := parseBackupScope(c.Query("scope"))
 	if err != nil {
 		api.RespondError(c, http.StatusBadRequest, err.Error())
@@ -456,6 +481,9 @@ func DownloadBackup(c *gin.Context) {
 		return
 	}
 	defer archive.Close()
+	userUUID, _ := c.Get("uuid")
+	actor, _ := userUUID.(string)
+	auditlog.Event(c.ClientIP(), actor, "warn", "audit.backup_download", map[string]string{"scope": string(scope)})
 	filename := fmt.Sprintf("Lite-%s-%s.zip", scope, now.Format("20060102-150405"))
 	c.Writer.Header().Set("Content-Type", "application/zip")
 	c.Writer.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", filename))

@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -35,7 +36,7 @@ func applyHTTPListenDefault(cmd *cobra.Command) {
 		}
 	}
 	if cmd == nil || !cmd.Flags().Changed("listen") {
-		if env := GetEnvFirst("", "LITE_LISTEN"); env != "" {
+		if env := strings.TrimSpace(os.Getenv("LITE_LISTEN")); env != "" {
 			flags.Listen = env
 		} else {
 			flags.Listen = dbcore.ResolveDefaultHTTPListen(dataDir)
@@ -52,6 +53,7 @@ func applyHTTPListenDefault(cmd *cobra.Command) {
 // 任一初始化阶段失败即中止启动，避免在半初始化状态下对外提供服务。
 func RunServer() {
 	reportTransparentHugePages()
+	configureServerRuntimeMemory()
 	app := NewApp()
 	if err := app.Bootstrap(); err != nil {
 		_ = app.Shutdown()

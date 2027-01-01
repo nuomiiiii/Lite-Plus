@@ -10,6 +10,7 @@ import (
 	"github.com/nuomiiiii/lite/nodemgt/inboundcfg"
 	"github.com/nuomiiiii/lite/nodemgt/models"
 	"github.com/nuomiiiii/lite/nodemgt/secretcrypt"
+	"gorm.io/gorm"
 )
 
 type snapshotCredential struct {
@@ -31,20 +32,20 @@ func (s *Store) ListUsersOnNode(nodeUUID string) ([]models.NodeUser, error) {
 	if strings.TrimSpace(nodeUUID) == "" {
 		return s.ListUsers("")
 	}
-	inbounds, err := s.ListInbounds(nodeUUID)
-	if err != nil {
+	var inboundIDs []string
+	if err := s.readDB().Model(&models.Inbound{}).Where("node_uuid = ?", nodeUUID).Pluck("id", &inboundIDs).Error; err != nil {
 		return nil, err
 	}
-	inboundIDs := make([]string, 0, len(inbounds))
-	for _, in := range inbounds {
-		inboundIDs = append(inboundIDs, in.ID)
-	}
+	return s.listUsersOnNodeWithInbounds(nodeUUID, inboundIDs)
+}
+
+func (s *Store) listUsersOnNodeWithInbounds(nodeUUID string, inboundIDs []string) ([]models.NodeUser, error) {
 	var granted []string
 	if len(inboundIDs) > 0 {
 		seenGrantUsers := map[string]struct{}{}
 		for _, chunk := range chunkStrings(inboundIDs, sqliteChunkSize) {
 			var part []string
-			if err := s.db.Model(&models.Grant{}).Where("inbound_id IN ?", chunk).Distinct("user_id").Pluck("user_id", &part).Error; err != nil {
+			if err := s.readDB().Model(&models.Grant{}).Where("inbound_id IN ?", chunk).Distinct("user_id").Pluck("user_id", &part).Error; err != nil {
 				return nil, err
 			}
 			for _, uid := range part {
@@ -57,14 +58,14 @@ func (s *Store) ListUsersOnNode(nodeUUID string) ([]models.NodeUser, error) {
 	}
 	if len(granted) == 0 {
 		var rows []models.NodeUser
-		return rows, s.db.Where("node_uuid = ?", nodeUUID).Order("created_at ASC").Find(&rows).Error
+		return rows, s.readDB().Where("node_uuid = ?", nodeUUID).Order("created_at ASC").Find(&rows).Error
 	}
 	if len(granted) <= sqliteChunkSize {
 		var rows []models.NodeUser
-		return rows, s.db.Where("node_uuid = ? OR id IN ?", nodeUUID, granted).Order("created_at ASC").Find(&rows).Error
+		return rows, s.readDB().Where("node_uuid = ? OR id IN ?", nodeUUID, granted).Order("created_at ASC").Find(&rows).Error
 	}
 	var directRows []models.NodeUser
-	if err := s.db.Where("node_uuid = ?", nodeUUID).Order("created_at ASC").Find(&directRows).Error; err != nil {
+	if err := s.readDB().Where("node_uuid = ?", nodeUUID).Order("created_at ASC").Find(&directRows).Error; err != nil {
 		return nil, err
 	}
 	byID := make(map[string]models.NodeUser, len(directRows)+len(granted))
@@ -73,7 +74,7 @@ func (s *Store) ListUsersOnNode(nodeUUID string) ([]models.NodeUser, error) {
 	}
 	for _, chunk := range chunkStrings(granted, sqliteChunkSize) {
 		var part []models.NodeUser
-		if err := s.db.Where("id IN ?", chunk).Find(&part).Error; err != nil {
+		if err := s.readDB().Where("id IN ?", chunk).Find(&part).Error; err != nil {
 			return nil, err
 		}
 		for _, u := range part {
@@ -116,13 +117,13 @@ func (s *Store) NodeIDsForUser(userID string) ([]string, error) {
 		ids = append(ids, g.InboundID)
 	}
 	for _, chunk := range chunkStrings(ids, sqliteChunkSize) {
-		var inbounds []models.Inbound
-		if err := s.db.Where("id IN ?", chunk).Find(&inbounds).Error; err != nil {
+		var nodeUUIDs []string
+		if err := s.readDB().Model(&models.Inbound{}).Where("id IN ?", chunk).Distinct("node_uuid").Pluck("node_uuid", &nodeUUIDs).Error; err != nil {
 			return nil, err
 		}
-		for _, in := range inbounds {
-			if in.NodeUUID != "" {
-				seen[in.NodeUUID] = struct{}{}
+		for _, nodeUUID := range nodeUUIDs {
+			if nodeUUID != "" {
+				seen[nodeUUID] = struct{}{}
 			}
 		}
 	}
@@ -133,14 +134,26 @@ func (s *Store) UserOnNode(userID, nodeUUID string) error {
 	if strings.TrimSpace(nodeUUID) == "" {
 		return nil
 	}
-	nodes, err := s.NodeIDsForUser(userID)
+	var directNode string
+	err := s.readDB().Model(&models.NodeUser{}).Select("node_uuid").Where("id = ?", userID).Take(&directNode).Error
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+	if err == nil && directNode == nodeUUID {
+		return nil
+	}
+	var hit int
+	err = s.readDB().Table("nodemgt_grants g").
+		Select("1").
+		Joins("INNER JOIN nodemgt_inbounds i ON i.id = g.inbound_id").
+		Where("g.user_id = ? AND i.node_uuid = ?", userID, nodeUUID).
+		Limit(1).
+		Scan(&hit).Error
 	if err != nil {
 		return err
 	}
-	for _, id := range nodes {
-		if id == nodeUUID {
-			return nil
-		}
+	if hit == 1 {
+		return nil
 	}
 	return ErrForbidden
 }
@@ -150,12 +163,16 @@ func (s *Store) NodeSnapshot(nodeUUID string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	inboundIDList := make([]string, 0, len(inbounds))
+	inboundIDs := make(map[string]struct{}, len(inbounds))
 	for i := range inbounds {
 		opened, openErr := openInboundSecretsStrict(inbounds[i])
 		if openErr != nil {
 			return nil, openErr
 		}
 		inbounds[i] = opened
+		inboundIDList = append(inboundIDList, opened.ID)
+		inboundIDs[opened.ID] = struct{}{}
 	}
 	outbounds, err := s.ListOutbounds(nodeUUID)
 	if err != nil {
@@ -172,13 +189,9 @@ func (s *Store) NodeSnapshot(nodeUUID string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	users, err := s.ListUsersOnNode(nodeUUID)
+	users, err := s.listUsersOnNodeWithInbounds(nodeUUID, inboundIDList)
 	if err != nil {
 		return nil, err
-	}
-	inboundIDs := map[string]struct{}{}
-	for _, in := range inbounds {
-		inboundIDs[in.ID] = struct{}{}
 	}
 	userIDs := make([]string, 0, len(users))
 	for _, u := range users {
@@ -191,7 +204,7 @@ func (s *Store) NodeSnapshot(nodeUUID string) (map[string]any, error) {
 	if len(userIDs) > 0 {
 		for _, chunk := range chunkStrings(userIDs, sqliteChunkSize) {
 			var grantRows []models.Grant
-			if err := s.db.Where("user_id IN ?", chunk).Order("created_at ASC").Find(&grantRows).Error; err != nil {
+			if err := s.readDB().Where("user_id IN ?", chunk).Order("created_at ASC").Find(&grantRows).Error; err != nil {
 				return nil, err
 			}
 			for _, g := range grantRows {
@@ -199,7 +212,7 @@ func (s *Store) NodeSnapshot(nodeUUID string) (map[string]any, error) {
 			}
 
 			var credRows []models.Credential
-			if err := s.db.Where("user_id IN ?", chunk).Order("created_at ASC").Find(&credRows).Error; err != nil {
+			if err := s.readDB().Where("user_id IN ?", chunk).Order("created_at ASC").Find(&credRows).Error; err != nil {
 				return nil, err
 			}
 			for i := range credRows {
@@ -215,7 +228,7 @@ func (s *Store) NodeSnapshot(nodeUUID string) (map[string]any, error) {
 		planIDSet := map[string]struct{}{}
 		for _, chunk := range chunkStrings(userIDs, sqliteChunkSize) {
 			var asgRows []models.Assignment
-			if err := s.db.Where("user_id IN ?", chunk).Order("created_at DESC").Find(&asgRows).Error; err != nil {
+			if err := s.readDB().Where("user_id IN ?", chunk).Order("created_at DESC").Find(&asgRows).Error; err != nil {
 				return nil, err
 			}
 			for _, a := range asgRows {
@@ -234,7 +247,7 @@ func (s *Store) NodeSnapshot(nodeUUID string) (map[string]any, error) {
 			}
 			for _, chunk := range chunkStrings(planIDs, sqliteChunkSize) {
 				var planRows []models.Plan
-				if err := s.db.Where("id IN ?", chunk).Find(&planRows).Error; err != nil {
+				if err := s.readDB().Where("id IN ?", chunk).Find(&planRows).Error; err != nil {
 					return nil, err
 				}
 				for _, p := range planRows {
@@ -250,8 +263,9 @@ func (s *Store) NodeSnapshot(nodeUUID string) (map[string]any, error) {
 		seenOps := map[string]struct{}{}
 		for _, chunk := range chunkStrings(userIDs, sqliteChunkSize) {
 			var ops []string
-			if err := s.db.Model(&models.QuotaLedger{}).
-				Where("user_id IN ? AND reason = ? AND created_at >= ?", chunk, ledgerReasonUsageDedup, cutoff).
+			// Literal reason matches partial index idx_nodemgt_quota_ledger_dedup_user_created_op.
+			if err := s.readDB().Model(&models.QuotaLedger{}).
+				Where("user_id IN ? AND reason = 'usage_dedup' AND created_at >= ?", chunk, cutoff).
 				Pluck("op_id", &ops).Error; err != nil {
 				return nil, err
 			}
@@ -266,8 +280,20 @@ func (s *Store) NodeSnapshot(nodeUUID string) (map[string]any, error) {
 			}
 		}
 	}
+	profile, profileErr := s.GetNodeProfile(nodeUUID)
+	nodeMult := 1.0
+	if profileErr == nil && profile != nil {
+		nodeMult = models.EffectiveTrafficMultiplier(profile.TrafficMultiplier)
+	}
 	snapUsers := make([]snapshotUser, 0, len(users))
 	for _, u := range users {
+		effMult := models.CombineTrafficMultipliers(nodeMult, models.EffectiveTrafficMultiplier(u.TrafficMultiplier))
+		if effMult == 1 {
+			u.TrafficMultiplier = nil
+		} else {
+			m := effMult
+			u.TrafficMultiplier = &m
+		}
 		view := snapshotUser{NodeUser: u, InboundIDs: []string{}}
 		for _, g := range grantsByUser[u.ID] {
 			if _, ok := inboundIDs[g.InboundID]; ok {
@@ -318,7 +344,7 @@ func (s *Store) NodeSnapshot(nodeUUID string) (map[string]any, error) {
 		"certs":           certs,
 		"dial_stack":      DialStackDual,
 	}
-	if profile, err := s.GetNodeProfile(nodeUUID); err == nil {
+	if profileErr == nil && profile != nil {
 		snapshot["dial_stack"] = NormalizeDialStack(profile.DialStack)
 		if len(profile.XrayDoH) > 0 {
 			snapshot["xray_doh"] = profile.XrayDoH

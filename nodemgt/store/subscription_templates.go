@@ -12,13 +12,13 @@ import (
 
 func (s *Store) ListSubscriptionTemplates() ([]models.SubscriptionTemplate, error) {
 	rows := []models.SubscriptionTemplate{}
-	err := s.db.Order("name ASC, id ASC").Find(&rows).Error
+	err := s.readDB().Order("name ASC, id ASC").Find(&rows).Error
 	return rows, err
 }
 
 func (s *Store) GetSubscriptionTemplate(id string) (*models.SubscriptionTemplate, error) {
 	var row models.SubscriptionTemplate
-	err := s.db.First(&row, "id = ?", id).Error
+	err := s.readDB().First(&row, "id = ?", id).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		err = ErrNotFound
 	}
@@ -78,7 +78,7 @@ func (s *Store) DeleteSubscriptionTemplate(id string) error {
 
 func (s *Store) ListSubscriptionTemplateBindings() ([]models.SubscriptionTemplateBinding, error) {
 	rows := []models.SubscriptionTemplateBinding{}
-	err := s.db.Order("scope ASC, scope_id ASC, client ASC").Find(&rows).Error
+	err := s.readDB().Order("scope ASC, scope_id ASC, client ASC").Find(&rows).Error
 	return rows, err
 }
 
@@ -154,7 +154,7 @@ func (s *Store) ResolveSubscriptionTemplate(row models.Subscription, client stri
 	scopes = append(scopes, [2]string{"global", ""})
 	for _, scope := range scopes {
 		var binding models.SubscriptionTemplateBinding
-		err := s.db.Where("scope = ? AND scope_id = ? AND client = ?", scope[0], scope[1], client).First(&binding).Error
+		err := s.readDB().Where("scope = ? AND scope_id = ? AND client = ?", scope[0], scope[1], client).First(&binding).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			continue
 		}

@@ -511,6 +511,66 @@ require_plus_repo() {
     return 0
 }
 
+is_valid_snapshot_tag() {
+    tag="$1"
+    case "$tag" in
+        Snapshot-*)
+            suffix="${tag#Snapshot-}"
+            case "$suffix" in
+                ""|*[!0-9]*) return 1 ;;
+                *) return 0 ;;
+            esac
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+verify_binary_checksum() {
+    download_url="$1"
+    file_path="$2"
+    file_name="$3"
+
+    sums_url="${download_url%/*}/SHA256SUMS"
+    sums_tmp=$(mktemp /tmp/lite-sums.XXXXXX) || {
+        log_error "无法创建校验和临时文件"
+        return 1
+    }
+    if ! download_file "$sums_url" "$sums_tmp"; then
+        rm -f "$sums_tmp"
+        log_error "下载 SHA256SUMS 失败: $sums_url"
+        return 1
+    fi
+
+    expected=$(awk -v target="$file_name" '$2 == target || $2 == ("*" target) { print tolower($1); exit }' "$sums_tmp")
+    rm -f "$sums_tmp"
+    case "$expected" in
+        ""|*[!0-9a-f]*)
+            log_error "SHA256SUMS 中未找到有效的 ${file_name} 校验值"
+            return 1
+            ;;
+    esac
+    if [ "${#expected}" -ne 64 ]; then
+        log_error "SHA256SUMS 中 ${file_name} 的校验值长度无效"
+        return 1
+    fi
+
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual=$(sha256sum "$file_path" | awk '{print tolower($1)}')
+    elif command -v openssl >/dev/null 2>&1; then
+        actual=$(openssl dgst -sha256 "$file_path" | awk '{print tolower($NF)}')
+    else
+        log_error "未找到 sha256sum 或 openssl，无法校验二进制完整性"
+        return 1
+    fi
+
+    if [ "$actual" != "$expected" ]; then
+        log_error "二进制 SHA-256 校验失败: 期望 ${expected}，实际 ${actual}"
+        return 1
+    fi
+    log_success "SHA-256 完整性校验通过 (${file_name})"
+    return 0
+}
+
 get_download_url() {
     require_plus_repo || return 1
     arch="$1"
@@ -519,8 +579,8 @@ get_download_url() {
     if [ "$CHANNEL" = "snapshot" ]; then
         log_info "获取最新 snapshot 版本..." >&2
         latest_snapshot=$(download_stdout "https://api.github.com/repos/${REPO}/releases" | grep '"tag_name"' | grep 'Snapshot-' | head -n 1 | sed -e 's/.*"tag_name": *"//' -e 's/".*//')
-        if [ -z "$latest_snapshot" ]; then
-            log_error "未找到 snapshot 版本" >&2
+        if [ -z "$latest_snapshot" ] || ! is_valid_snapshot_tag "$latest_snapshot"; then
+            log_error "未找到有效的 snapshot 版本" >&2
             return 1
         fi
         log_info "最新 snapshot 版本: $latest_snapshot" >&2
@@ -536,6 +596,7 @@ write_env_file() {
     cat > "$ENV_FILE" << EOF
 LISTEN_PORT=${port}
 EOF
+    chmod 600 "$ENV_FILE"
 }
 
 read_listen_port() {
@@ -777,12 +838,28 @@ install_binary() {
 
     log_step "下载 Lite-Plus 二进制文件..."
     log_info "URL: $download_url"
-    if ! download_file "$download_url" "$BINARY_PATH"; then
+    tmp_bin=$(mktemp /tmp/lite-download.XXXXXX) || {
+        ui_msgbox "错误" "无法创建下载临时文件。"
+        return 1
+    }
+    if ! download_file "$download_url" "$tmp_bin"; then
+        rm -f "$tmp_bin"
         ui_msgbox "错误" "下载失败，请检查网络连接。"
         return 1
     fi
 
-    chmod +x "$BINARY_PATH"
+    if ! verify_binary_checksum "$download_url" "$tmp_bin" "Lite-linux-${arch}"; then
+        rm -f "$tmp_bin"
+        ui_msgbox "错误" "二进制 SHA-256 校验失败，已中止安装。"
+        return 1
+    fi
+
+    chmod 755 "$tmp_bin"
+    if ! mv -f "$tmp_bin" "$BINARY_PATH"; then
+        rm -f "$tmp_bin"
+        ui_msgbox "错误" "写入二进制文件失败: $BINARY_PATH"
+        return 1
+    fi
     log_success "Lite-Plus 二进制文件安装完成: $BINARY_PATH"
 
     if ! service_available; then
@@ -806,11 +883,18 @@ install_binary() {
 
 restore_upgrade_backup() {
     rm -f "$download_path"
-    if ! cp "$backup_path" "$BINARY_PATH"; then
+    service_ctl stop >/dev/null 2>&1 || true
+    restore_tmp="${BINARY_PATH}.restore.$$"
+    if ! cp "$backup_path" "$restore_tmp"; then
+        rm -f "$restore_tmp"
         log_error "恢复原二进制文件失败: $backup_path"
         return 1
     fi
-    chmod +x "$BINARY_PATH" || return 1
+    if ! chmod 755 "$restore_tmp" || ! mv -f "$restore_tmp" "$BINARY_PATH"; then
+        rm -f "$restore_tmp"
+        log_error "原子替换原二进制文件失败: $BINARY_PATH"
+        return 1
+    fi
     service_ctl start || return 1
     wait_for_service_active
 }
@@ -830,8 +914,45 @@ upgrade_lite() {
 
     select_channel
 
+    arch=$(detect_arch)
+    if [ $? -ne 0 ] || [ -z "$arch" ]; then
+        log_error "检测系统架构失败，升级已取消"
+        ui_msgbox "错误" "检测系统架构失败，升级已取消，原服务未受影响。"
+        return 1
+    fi
+
+    download_url=$(get_download_url "$arch")
+    if [ $? -ne 0 ] || [ -z "$download_url" ]; then
+        log_error "获取下载链接失败，升级已取消"
+        ui_msgbox "错误" "获取下载链接失败，升级已取消，原服务未受影响。"
+        return 1
+    fi
+
+    download_path=$(mktemp /tmp/lite-download.XXXXXX)
+    if [ $? -ne 0 ] || [ -z "$download_path" ]; then
+        log_error "创建下载临时文件失败，升级已取消"
+        ui_msgbox "错误" "无法创建下载临时文件，升级已取消，原服务未受影响。"
+        return 1
+    fi
+
+    log_step "下载最新版本..."
+    if ! download_file "$download_url" "$download_path"; then
+        rm -f "$download_path"
+        log_error "下载失败，升级已取消"
+        ui_msgbox "错误" "下载失败，升级已取消，原服务未受影响。"
+        return 1
+    fi
+
+    if ! verify_binary_checksum "$download_url" "$download_path" "Lite-linux-${arch}"; then
+        rm -f "$download_path"
+        log_error "SHA-256 校验失败，升级已取消"
+        ui_msgbox "错误" "新版本 SHA-256 校验失败，升级已取消，原服务未受影响。"
+        return 1
+    fi
+
     log_step "停止 Lite-Plus 服务..."
     if ! stop_current_or_legacy_service; then
+        rm -f "$download_path"
         if service_ctl start && wait_for_service_active; then
             ui_msgbox "错误" "停止 Lite-Plus 服务失败，升级已取消并已确认原服务正常运行。"
         else
@@ -846,6 +967,7 @@ upgrade_lite() {
         backup_path="${backup_path}.$$"
     fi
     if ! cp "$BINARY_PATH" "$backup_path"; then
+        rm -f "$download_path"
         log_error "备份当前二进制文件失败，升级已取消"
         if service_ctl start && wait_for_service_active; then
             ui_msgbox "错误" "备份当前版本失败，升级已取消并已重新启动原服务。"
@@ -855,51 +977,7 @@ upgrade_lite() {
         return 1
     fi
 
-    download_path=$(mktemp /tmp/lite-download.XXXXXX)
-    if [ $? -ne 0 ] || [ -z "$download_path" ]; then
-        log_error "创建下载临时文件失败，升级已取消"
-        if service_ctl start && wait_for_service_active; then
-            ui_msgbox "错误" "无法创建下载临时文件，升级已取消并已重新启动原服务。"
-        else
-            ui_msgbox "错误" "无法创建下载临时文件，升级已取消，但原服务未能重新启动，请检查服务日志。"
-        fi
-        return 1
-    fi
-
-    arch=$(detect_arch)
-    if [ $? -ne 0 ] || [ -z "$arch" ]; then
-        log_error "检测系统架构失败，正在从本次备份恢复"
-        if restore_upgrade_backup; then
-            ui_msgbox "错误" "检测系统架构失败，已从本次备份恢复。"
-        else
-            ui_msgbox "错误" "检测系统架构失败，且原版本恢复后未能正常运行，请检查服务日志。"
-        fi
-        return 1
-    fi
-
-    download_url=$(get_download_url "$arch")
-    if [ $? -ne 0 ] || [ -z "$download_url" ]; then
-        log_error "获取下载链接失败，正在从备份恢复"
-        if restore_upgrade_backup; then
-            ui_msgbox "错误" "获取下载链接失败，已从本次备份恢复。"
-        else
-            ui_msgbox "错误" "获取下载链接失败，且原版本恢复后未能正常运行，请检查服务日志。"
-        fi
-        return 1
-    fi
-
-    log_step "下载最新版本..."
-    if ! download_file "$download_url" "$download_path"; then
-        log_error "下载失败，正在从备份恢复"
-        if restore_upgrade_backup; then
-            ui_msgbox "错误" "下载失败，已从本次备份恢复。"
-        else
-            ui_msgbox "错误" "下载失败，且原版本恢复后未能正常运行，请检查服务日志。"
-        fi
-        return 1
-    fi
-
-    if ! chmod +x "$download_path" || ! mv -f "$download_path" "$BINARY_PATH"; then
+    if ! chmod 755 "$download_path" || ! mv -f "$download_path" "$BINARY_PATH"; then
         log_error "安装新版本失败，正在从本次备份恢复"
         if restore_upgrade_backup; then
             ui_msgbox "错误" "安装新版本失败，已从本次备份恢复。"
@@ -909,23 +987,42 @@ upgrade_lite() {
         return 1
     fi
 
-    log_step "刷新服务配置..."
-    if ! create_service "$(read_listen_port)"; then
-        log_error "刷新服务配置失败，正在从本次备份恢复"
-        if restore_upgrade_backup; then
-            ui_msgbox "错误" "刷新服务配置失败，已从本次备份恢复。"
-        else
-            ui_msgbox "错误" "刷新服务配置失败，且原版本恢复后未能正常运行，请检查服务日志。"
+    log_step "检查服务配置..."
+    manager=$(current_service_manager)
+    service_exists=0
+    case "$manager" in
+        systemd)
+            [ -f "$(systemd_unit_file)" ] && service_exists=1
+            ;;
+        procd)
+            [ -f "$(initd_script)" ] && service_exists=1
+            ;;
+    esac
+    if [ "$service_exists" -eq 1 ] && ! legacy_unit_present; then
+        log_info "保留现有服务配置（避免覆盖自定义监听地址与运行用户）"
+        [ -f "$ENV_FILE" ] && chmod 600 "$ENV_FILE" 2>/dev/null || true
+        if [ "$manager" = "systemd" ]; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
         fi
-        return 1
+    else
+        if ! create_service "$(read_listen_port)"; then
+            log_error "创建服务配置失败，正在从本次备份恢复"
+            if restore_upgrade_backup; then
+                ui_msgbox "错误" "创建服务配置失败，已从本次备份恢复。"
+            else
+                ui_msgbox "错误" "创建服务配置失败，且原版本恢复后未能正常运行，请检查服务日志。"
+            fi
+            return 1
+        fi
+        migrate_legacy_service
+        service_enable >/dev/null 2>&1 || true
     fi
-    migrate_legacy_service
-    service_enable >/dev/null 2>&1 || true
 
     log_step "重启 Lite-Plus 服务..."
     service_ctl start
 
     if wait_for_service_active; then
+        rm -f "$backup_path"
         ui_msgbox "升级完成" "Lite-Plus 升级成功 (通道: $CHANNEL)。后台一键更新已启用。"
     else
         log_error "新版本服务未能启动，正在从本次备份恢复"

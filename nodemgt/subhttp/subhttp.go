@@ -407,7 +407,7 @@ func Gate() gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		st := store.New(dbcore.GetDBInstance())
+		st := store.NewWithReadDBResolver(dbcore.GetDBInstance(), dbcore.GetReadDBInstance)
 		cfg, err := LoadConfig(st)
 		if err != nil || IsReservedPath(cfg.Path) {
 			c.Next()
@@ -502,7 +502,7 @@ func ExpandedExtras(st *store.Store, userID, extraURLs string) []string {
 }
 
 func Start() error {
-	st := store.New(dbcore.GetDBInstance())
+	st := store.NewWithReadDBResolver(dbcore.GetDBInstance(), dbcore.GetReadDBInstance)
 	cfg, err := LoadConfig(st)
 	if err != nil {
 		return err
@@ -528,7 +528,7 @@ func Apply(cfg Config) error {
 	engine := gin.New()
 	engine.Use(gin.Recovery())
 	engine.NoRoute(func(c *gin.Context) {
-		st := store.New(dbcore.GetDBInstance())
+		st := store.NewWithReadDBResolver(dbcore.GetDBInstance(), dbcore.GetReadDBInstance)
 		loaded, err := LoadConfig(st)
 		if err != nil {
 			c.String(http.StatusNotFound, "not found")

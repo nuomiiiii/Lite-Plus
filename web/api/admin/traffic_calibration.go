@@ -38,7 +38,7 @@ func (request trafficCalibrationRequest) usage() (trafficledger.Usage, error) {
 
 func findTrafficCalibrationClient(uuid string) (models.Client, error) {
 	var client models.Client
-	err := dbcore.GetDBInstance().
+	err := dbcore.GetReadDBInstance().
 		Select("uuid", "name", "traffic_reset_day", "traffic_reset_time", "traffic_reset_timezone").
 		Where("uuid = ?", uuid).
 		First(&client).Error

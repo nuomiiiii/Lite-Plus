@@ -144,9 +144,11 @@ type NodeUser struct {
 	DisplayName       string     `json:"display_name" gorm:"type:varchar(100)"`
 	Kind              string     `json:"kind" gorm:"type:varchar(16);not null;default:''"`
 	Status            string     `json:"status" gorm:"type:varchar(16);not null;default:'active'"`
+	SortIndex         int        `json:"sort_index" gorm:"not null;default:0;index"`
 	ExpiresAt         *time.Time `json:"expires_at"`
 	TrafficResetDay   int        `json:"traffic_reset_day" gorm:"not null;default:0"`
 	TrafficResetCycle string     `json:"traffic_reset_cycle" gorm:"type:varchar(64)"`
+	TrafficMultiplier *float64   `json:"traffic_multiplier,omitempty"`
 	RateLimitBps      int64      `json:"rate_limit_bps" gorm:"not null;default:0"`
 	DeviceLimit       int        `json:"device_limit" gorm:"not null;default:0"`
 	QuotaBytes        int64      `json:"quota_bytes" gorm:"not null;default:0"`
@@ -333,14 +335,14 @@ func (Certificate) TableName() string { return "nodemgt_certs" }
 type ControlCommand struct {
 	ID          string     `json:"id" gorm:"type:varchar(36);primaryKey"`
 	OperationID string     `json:"operation_id" gorm:"type:varchar(64);uniqueIndex;not null"`
-	NodeUUID    string     `json:"node_uuid" gorm:"type:varchar(36);index;not null"`
+	NodeUUID    string     `json:"node_uuid" gorm:"type:varchar(36);index;index:idx_nodemgt_cmd_node_created,priority:1;not null"`
 	Kind        string     `json:"kind" gorm:"type:varchar(32);not null"`
 	PayloadJSON string     `json:"payload_json" gorm:"type:longtext"`
 	Status      string     `json:"status" gorm:"type:varchar(16);not null;default:'pending'"`
 	Attempts    int        `json:"attempts" gorm:"not null;default:0"`
 	LastError   string     `json:"last_error" gorm:"type:varchar(512)"`
 	AckedAt     *time.Time `json:"acked_at"`
-	CreatedAt   time.Time  `json:"created_at"`
+	CreatedAt   time.Time  `json:"created_at" gorm:"index:idx_nodemgt_cmd_node_created,priority:2"`
 	UpdatedAt   time.Time  `json:"updated_at"`
 }
 
@@ -366,10 +368,11 @@ type Setting struct {
 func (Setting) TableName() string { return "nodemgt_settings" }
 
 type NodeProfile struct {
-	NodeUUID  string    `json:"node_uuid" gorm:"type:varchar(36);primaryKey"`
-	DialStack string    `json:"dial_stack" gorm:"type:varchar(32);not null;default:'dual'"`
-	XrayDoH   []string  `json:"xray_doh,omitempty" gorm:"column:xray_doh;serializer:json;type:text"`
-	UpdatedAt time.Time `json:"updated_at"`
+	NodeUUID          string    `json:"node_uuid" gorm:"type:varchar(36);primaryKey"`
+	DialStack         string    `json:"dial_stack" gorm:"type:varchar(32);not null;default:'dual'"`
+	XrayDoH           []string  `json:"xray_doh,omitempty" gorm:"column:xray_doh;serializer:json;type:text"`
+	TrafficMultiplier *float64  `json:"traffic_multiplier,omitempty"`
+	UpdatedAt         time.Time `json:"updated_at"`
 }
 
 func (NodeProfile) TableName() string { return "nodemgt_node_profiles" }

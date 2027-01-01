@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nuomiiiii/lite/nodemgt/cert"
@@ -73,6 +74,92 @@ func PushPending(st *store.Store, nodeUUID string) error {
 	var firstErr error
 	for _, cmd := range cmds {
 		if err := PushCommand(st, cmd); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+const reconcilePullCooldown = 60 * time.Second
+
+var reconcileGate struct {
+	mu       sync.Mutex
+	inFlight map[string]bool
+	lastAt   map[string]time.Time
+}
+
+// ReconcileMissingDeliveriesThrottled coalesces concurrent pull/connect calls
+// for the same node and enforces a per-node cooldown so flapping or compromised
+// agents cannot starve SQLite or enqueue duplicate applyConfig commands.
+func ReconcileMissingDeliveriesThrottled(st *store.Store, nodeUUID string) error {
+	id := strings.TrimSpace(nodeUUID)
+	if st == nil || id == "" {
+		return nil
+	}
+	return reconcileNodeWithGate(st, id, true)
+}
+
+func reconcileNodeWithGate(st *store.Store, id string, respectCooldown bool) error {
+	now := time.Now()
+	reconcileGate.mu.Lock()
+	if reconcileGate.inFlight == nil {
+		reconcileGate.inFlight = make(map[string]bool)
+		reconcileGate.lastAt = make(map[string]time.Time)
+	}
+	if reconcileGate.inFlight[id] || (respectCooldown && !reconcileGate.lastAt[id].IsZero() && now.Sub(reconcileGate.lastAt[id]) < reconcilePullCooldown) {
+		reconcileGate.mu.Unlock()
+		return nil
+	}
+	reconcileGate.inFlight[id] = true
+	reconcileGate.mu.Unlock()
+	defer func() {
+		done := time.Now()
+		reconcileGate.mu.Lock()
+		delete(reconcileGate.inFlight, id)
+		reconcileGate.lastAt[id] = done
+		if len(reconcileGate.lastAt) > 256 {
+			for k, ts := range reconcileGate.lastAt {
+				if done.Sub(ts) >= reconcilePullCooldown {
+					delete(reconcileGate.lastAt, k)
+				}
+			}
+		}
+		reconcileGate.mu.Unlock()
+	}()
+	if !agent_runtime.IsAgentOnline(id) {
+		return nil
+	}
+	missing, err := st.NodesMissingConfigDelivery(id)
+	if err != nil || len(missing) == 0 {
+		return err
+	}
+	if err := EnqueueApplyConfig(st, id); err != nil {
+		return err
+	}
+	return PushPending(st, id)
+}
+
+// ReconcileMissingDeliveries ensures any node with configured nodemgt resources
+// but no remaining applyConfig delivery record receives a fresh idempotent
+// snapshot (self-healing nodes whose older history was pruned).
+func ReconcileMissingDeliveries(st *store.Store, nodeUUID string) error {
+	if st == nil {
+		return nil
+	}
+	id := strings.TrimSpace(nodeUUID)
+	if id != "" {
+		return reconcileNodeWithGate(st, id, false)
+	}
+	missing, err := st.NodesMissingConfigDelivery("")
+	if err != nil || len(missing) == 0 {
+		return err
+	}
+	var firstErr error
+	for _, nodeID := range missing {
+		if !agent_runtime.IsAgentOnline(nodeID) {
+			continue
+		}
+		if err := reconcileNodeWithGate(st, nodeID, false); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}

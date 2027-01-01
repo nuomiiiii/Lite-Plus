@@ -53,7 +53,11 @@ func DeleteClient(clientUuid string) error {
 		logger.Errorf("metricstore", "Client %s was deleted; metric cleanup remains queued: %v", clientUuid, err)
 	}
 	trafficledger.InvalidateCalibratedCycleCache()
+	mcpCapabilityMu.Lock()
+	delete(mcpCapabilitySeen, clientUuid)
+	mcpCapabilityMu.Unlock()
 	invalidateClientListCache()
+	billing.InvalidateCache()
 	if pingTasksChanged {
 		if err := tasks.ReloadPingSchedule(); err != nil {
 			return err
@@ -159,6 +163,7 @@ func deleteClient(db *gorm.DB, clientUuid string) (bool, error) {
 			"traffic daily ledger":            &models.TrafficDailyLedger{},
 			"traffic cycle first days":        &models.TrafficCycleFirstDay{},
 			"traffic calibration adjustments": &models.TrafficCalibrationAdjustment{},
+			"traffic reminder states":         &models.TrafficReminderState{},
 			"ping loss notifications":         &models.PingLossNotification{},
 			"task results":                    &models.TaskResult{},
 			"deployment profile":              &models.ClientDeploymentProfile{},
@@ -261,6 +266,7 @@ func deleteClient(db *gorm.DB, clientUuid string) (bool, error) {
 		return nil
 	})
 	if err == nil {
+		billing.InvalidateCache()
 		invalidateClientListCache()
 	}
 	return pingTasksChanged, err
@@ -299,7 +305,7 @@ func SaveClientInfo(update map[string]interface{}) error {
 		clientUUID, _ := update["uuid"].(string)
 		if !autoOrder && clientUUID != "" && basicInfoCache.validForDB(db) {
 			var refreshed models.Client
-			if readErr := db.Where("uuid = ?", clientUUID).First(&refreshed).Error; readErr == nil {
+			if readErr := dbcore.GetReadDBInstance().Where("uuid = ?", clientUUID).First(&refreshed).Error; readErr == nil {
 				applyClientDisplayFields(&refreshed, time.Now().UTC())
 				patchCachedClient(db, clientUUID, func(dst *models.Client) {
 					prevStatus := dst.DeploymentStatus
@@ -322,19 +328,46 @@ func autoOrderNewClientsEnabled() bool {
 	return enabled
 }
 
+var allowedAgentBasicInfoColumns = map[string]struct{}{
+	"cpu_name":               {},
+	"cpu_cores":              {},
+	"cpu_physical_cores":     {},
+	"arch":                   {},
+	"os":                     {},
+	"kernel_version":         {},
+	"ipv4":                   {},
+	"ipv6":                   {},
+	"region":                 {},
+	"mem_total":              {},
+	"swap_total":             {},
+	"disk_total":             {},
+	"gpu_name":               {},
+	"virtualization":         {},
+	"version":                {},
+	"remote_protocol":        {},
+	"remote_control_enabled": {},
+}
+
 func saveClientInfoWithAutoOrder(db *gorm.DB, update map[string]interface{}, autoOrder bool) error {
 	clientUUID, ok := update["uuid"].(string)
 	if !ok || clientUUID == "" {
 		return fmt.Errorf("invalid client UUID")
 	}
 
-	// 确保更新的字段不为空
-	if len(update) == 0 {
+	// Filter to explicit agent-reported hardware/runtime telemetry columns so a
+	// compromised agent or expiring previous_token can never overwrite tokens,
+	// remote_control_protected, visibility, billing, or public remarks.
+	filtered := make(map[string]interface{}, len(allowedAgentBasicInfoColumns)+1)
+	for key, val := range update {
+		if _, allowed := allowedAgentBasicInfoColumns[key]; allowed {
+			filtered[key] = val
+		}
+	}
+	if len(filtered) == 0 {
 		return fmt.Errorf("no fields to update")
 	}
-
-	delete(update, "remote_control_protected")
-	update["updated_at"] = time.Now().UTC()
+	filtered["updated_at"] = time.Now().UTC()
+	update = filtered
 
 	toFloat64 := func(value interface{}) (float64, bool) {
 		switch typed := value.(type) {
@@ -414,11 +447,6 @@ func saveClientInfoWithAutoOrder(db *gorm.DB, update map[string]interface{}, aut
 	if value, exists := update["remote_protocol"]; exists {
 		if numericValue, ok := toFloat64(value); ok {
 			update["remote_protocol"] = int(numericValue)
-		}
-	}
-	if value, exists := update["mcp_full_version"]; exists {
-		if numericValue, ok := toFloat64(value); ok {
-			update["mcp_full_version"] = int(numericValue)
 		}
 	}
 
@@ -563,6 +591,7 @@ func CreateClient() (clientUUID, token string, err error) {
 	if err := tasks.ApplyReturnRouteTemplatesToNewClient(clientUUID); err != nil {
 		logger.ErrorArgs("clients", "Failed to apply return-route templates to new client:", err)
 	}
+	billing.InvalidateCache()
 	invalidateClientListCache()
 	return clientUUID, token, nil
 }
@@ -589,6 +618,7 @@ func CreateClientWithName(name string) (clientUUID, token string, err error) {
 	if err := tasks.ApplyReturnRouteTemplatesToNewClient(clientUUID); err != nil {
 		logger.ErrorArgs("clients", "Failed to apply return-route templates to new client:", err)
 	}
+	billing.InvalidateCache()
 	invalidateClientListCache()
 	return clientUUID, token, nil
 }
@@ -618,7 +648,7 @@ func newClient(clientUUID, token, name string, now time.Time) models.Client {
 	}
 */
 func GetClientByUUID(uuid string) (client models.Client, err error) {
-	db := dbcore.GetDBInstance()
+	db := dbcore.GetReadDBInstance()
 	err = db.Where("uuid = ?", uuid).First(&client).Error
 	if err != nil {
 		return models.Client{}, err
@@ -635,7 +665,7 @@ func DisplayName(uuid string) string {
 		return ""
 	}
 	var client models.Client
-	err := dbcore.GetDBInstance().Select("name").Where("uuid = ?", uuid).Take(&client).Error
+	err := dbcore.GetReadDBInstance().Select("name").Where("uuid = ?", uuid).Take(&client).Error
 	if err != nil || strings.TrimSpace(client.Name) == "" {
 		return uuid
 	}
@@ -645,10 +675,14 @@ func DisplayName(uuid string) string {
 const uuidQueryChunkSize = 400
 
 func GetClientsByUUIDs(uuids []string) (map[string]models.Client, error) {
-	return getClientsByUUIDs(dbcore.GetDBInstance(), uuids)
+	return getClientsByUUIDsWithResolver(dbcore.GetReadDBInstance, uuids)
 }
 
 func getClientsByUUIDs(db *gorm.DB, uuids []string) (map[string]models.Client, error) {
+	return getClientsByUUIDsWithResolver(func() *gorm.DB { return db }, uuids)
+}
+
+func getClientsByUUIDsWithResolver(resolveDB func() *gorm.DB, uuids []string) (map[string]models.Client, error) {
 	out := make(map[string]models.Client, len(uuids))
 	if len(uuids) == 0 {
 		return out, nil
@@ -671,12 +705,18 @@ func getClientsByUUIDs(db *gorm.DB, uuids []string) (map[string]models.Client, e
 			end = len(unique)
 		}
 		var rows []models.Client
-		err := db.Select(
+		err := resolveDB().Select(
 			"uuid",
+			"name",
+			"os",
 			"remote_protocol",
 			"remote_control_enabled",
 			"mcp_full",
 			"mcp_full_version",
+			"firewall",
+			"firewall_version",
+			"service_protection",
+			"service_protection_version",
 		).
 			Where("uuid IN ?", unique[i:end]).
 			Find(&rows).Error
@@ -764,7 +804,7 @@ func GetClientBasicInfoByUUIDs(uuids []string) (clients []models.Client, err err
 	if len(uuids) == 0 {
 		return []models.Client{}, nil
 	}
-	return getClientBasicInfo(dbcore.GetDBInstance().Where("uuid IN ?", uuids))
+	return getClientBasicInfo(dbcore.GetReadDBInstance().Where("uuid IN ?", uuids))
 }
 
 func getClientBasicInfo(query *gorm.DB) (clients []models.Client, err error) {
@@ -854,8 +894,65 @@ func saveClientWithDispatchAt(db *gorm.DB, updates map[string]interface{}, sourc
 		return ClientDispatch{}, err
 	}
 	trafficledger.InvalidateCalibratedCycleCache()
+	billing.InvalidateCache()
 	invalidateClientListCache()
 	return dispatch, nil
+}
+
+var ErrFieldNotEditable = errors.New("field is not editable")
+
+var allowedClientEditInputFields = map[string]struct{}{
+	"uuid":                    {},
+	"name":                    {},
+	"group":                   {},
+	"tags":                    {},
+	"bandwidth":               {},
+	"remark":                  {},
+	"public_remark":           {},
+	"hidden":                  {},
+	"weight":                  {},
+	"price":                   {},
+	"billing_cycle":           {},
+	"auto_renewal":            {},
+	"currency":                {},
+	"expired_at":              {},
+	"expiry_timezone":         {},
+	"expiry_local_datetime":   {},
+	"renew_expiry":            {},
+	"_match_expired_at":       {},
+	"region_override":         {},
+	"traffic_limit":           {},
+	"traffic_limit_type":      {},
+	"traffic_reset_day":       {},
+	"traffic_reset_time":      {},
+	"traffic_reset_timezone":  {},
+	"traffic_reset_allowance": {},
+}
+
+var allowedClientWriteColumns = map[string]struct{}{
+	"name":                    {},
+	"group":                   {},
+	"tags":                    {},
+	"bandwidth":               {},
+	"remark":                  {},
+	"public_remark":           {},
+	"hidden":                  {},
+	"weight":                  {},
+	"price":                   {},
+	"billing_cycle":           {},
+	"auto_renewal":            {},
+	"currency":                {},
+	"expired_at":              {},
+	"expiry_timezone":         {},
+	"region_override":         {},
+	"traffic_limit":           {},
+	"traffic_limit_type":      {},
+	"traffic_reset_day":       {},
+	"traffic_reset_time":      {},
+	"traffic_reset_timezone":  {},
+	"traffic_reset_allowance": {},
+	"traffic_reset_cycle":     {},
+	"updated_at":              {},
 }
 
 func saveClientTransaction(db *gorm.DB, updates map[string]interface{}, source string, now time.Time) (ClientDispatch, error) {
@@ -863,6 +960,13 @@ func saveClientTransaction(db *gorm.DB, updates map[string]interface{}, source s
 	if !ok || clientUUID == "" {
 		return ClientDispatch{}, fmt.Errorf("invalid client UUID")
 	}
+
+	for key := range updates {
+		if _, allowed := allowedClientEditInputFields[key]; !allowed {
+			return ClientDispatch{}, fmt.Errorf("%w: %s", ErrFieldNotEditable, key)
+		}
+	}
+	delete(updates, "uuid")
 
 	// 确保更新的字段不为空
 	if len(updates) == 0 {
@@ -1107,8 +1211,15 @@ func saveClientTransaction(db *gorm.DB, updates map[string]interface{}, source s
 
 	updates["updated_at"] = now
 
+	dbUpdates := make(map[string]interface{}, len(updates))
+	for key, value := range updates {
+		if _, allowed := allowedClientWriteColumns[key]; allowed {
+			dbUpdates[key] = value
+		}
+	}
+
 	if db.Migrator().HasTable(&models.BillingPriceVersion{}) {
-		if err := billing.CapturePriceVersion(db, existing, updates, source, now); err != nil {
+		if err := billing.CapturePriceVersion(db, existing, dbUpdates, source, now); err != nil {
 			return ClientDispatch{}, err
 		}
 	}
@@ -1116,7 +1227,7 @@ func saveClientTransaction(db *gorm.DB, updates map[string]interface{}, source s
 	if hasMatch {
 		query = query.Where("expired_at = ?", matchExpiredAt)
 	}
-	result := query.Updates(updates)
+	result := query.Updates(dbUpdates)
 	if result.Error != nil {
 		return ClientDispatch{}, result.Error
 	}
@@ -1349,13 +1460,14 @@ func AdoptTrafficResetDay(clientUUID string, value interface{}) error {
 		return nil
 	}
 	db := dbcore.GetDBInstance()
-	err = db.Model(&models.Client{}).
+	res := db.Model(&models.Client{}).
 		Where("uuid = ? AND traffic_reset_day IS NULL", clientUUID).
-		Update("traffic_reset_day", *day).Error
-	if err == nil {
+		Update("traffic_reset_day", *day)
+	if res.Error == nil && res.RowsAffected > 0 {
+		billing.InvalidateCache()
 		invalidateClientListCache()
 	}
-	return err
+	return res.Error
 }
 
 var (

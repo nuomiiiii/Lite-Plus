@@ -99,7 +99,8 @@ func dueForRenew(autoRenew bool, status string, notAfter *time.Time, updatedAt, 
 
 func openNeedCSR(st *store.Store) (map[string]bool, error) {
 	var rows []models.ControlCommand
-	err := st.DB().Where("kind = ? AND status IN ?", "needCSR", []string{models.CmdPending, models.CmdSent}).Find(&rows).Error
+	// Literal status predicate matches partial index idx_nodemgt_cmd_active_dispatch.
+	err := st.ReadDB().Where("status IN ('pending', 'sent') AND kind = 'needCSR'").Find(&rows).Error
 	if err != nil {
 		return nil, err
 	}

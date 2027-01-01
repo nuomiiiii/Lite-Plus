@@ -2,6 +2,7 @@ package firewall
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/nuomiiiii/lite/database/clients"
@@ -46,6 +47,9 @@ func PlannedInboundFirewallOp(wasLinked bool, wantAllow *bool, prev *nodemgtmode
 }
 
 func inboundFirewallSpecChanged(prev, next nodemgtmodels.Inbound, nextCfg inboundcfg.Settings) bool {
+	if strings.TrimSpace(prev.NodeUUID) != strings.TrimSpace(next.NodeUUID) {
+		return true
+	}
 	if prev.Enabled != next.Enabled || prev.Port != next.Port {
 		return true
 	}
@@ -78,6 +82,115 @@ func UnlinkInbound(nodeUUID, inboundID string) error {
 	return replaceInboundRules(nodeUUID, nodemgtmodels.Inbound{ID: inboundID, NodeUUID: nodeUUID}, inboundcfg.Settings{}, false)
 }
 
+func portCoveredByRule(rulePort string, targetPort int) bool {
+	if targetPort <= 0 {
+		return false
+	}
+	rulePort = strings.TrimSpace(rulePort)
+	if rulePort == "*" || strings.EqualFold(rulePort, "all") || strings.EqualFold(rulePort, "any") {
+		return true
+	}
+	if fromStr, toStr, ok := strings.Cut(rulePort, "-"); ok {
+		from, err1 := strconv.Atoi(strings.TrimSpace(fromStr))
+		to, err2 := strconv.Atoi(strings.TrimSpace(toStr))
+		return err1 == nil && err2 == nil && from <= targetPort && targetPort <= to
+	}
+	p, err := strconv.Atoi(rulePort)
+	return err == nil && p == targetPort
+}
+
+func checkManualDenyConflict(rules []v2.FirewallRule, candidate v2.FirewallRule, targetPort int) error {
+	key := RuleIdentityKey(candidate)
+	for _, cur := range rules {
+		if cur.Origin == v2.FirewallOriginInbound {
+			continue
+		}
+		action := strings.ToLower(strings.TrimSpace(cur.Action))
+		if action == v2.FirewallActionAllow {
+			if candidate.Enabled && !cur.Enabled && RuleIdentityKey(cur) == key {
+				return fmt.Errorf("端口 %d/%s (%s) 已存在已禁用的手动放行规则，请先在防火墙中处理后再自动放行", targetPort, candidate.Protocol, candidate.Stack)
+			}
+			continue
+		}
+		if action != v2.FirewallActionDeny {
+			continue
+		}
+		if RuleIdentityKey(cur) == key {
+			return fmt.Errorf("端口 %d/%s (%s) 已存在手动拒绝规则，请先在防火墙中处理后再自动放行", targetPort, candidate.Protocol, candidate.Stack)
+		}
+		if candidate.Enabled &&
+			cur.Enabled &&
+			unsourcedFirewallSource(cur.Source) &&
+			strings.EqualFold(strings.TrimSpace(cur.Protocol), candidate.Protocol) &&
+			strings.EqualFold(strings.TrimSpace(cur.Stack), candidate.Stack) &&
+			portCoveredByRule(cur.Port, targetPort) {
+			return fmt.Errorf("端口 %d/%s (%s) 已被手动拒绝规则 (%s) 覆盖，请先在防火墙中处理后再自动放行", targetPort, candidate.Protocol, candidate.Stack, cur.Port)
+		}
+	}
+	return nil
+}
+
+func hasExistingManualAllow(rules []v2.FirewallRule, candidate v2.FirewallRule) bool {
+	key := RuleIdentityKey(candidate)
+	for _, cur := range rules {
+		if cur.Origin == v2.FirewallOriginInbound {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(cur.Action), v2.FirewallActionAllow) &&
+			RuleIdentityKey(cur) == key &&
+			(cur.Enabled || !candidate.Enabled) {
+			return true
+		}
+	}
+	return false
+}
+
+func CheckInboundManualDenyConflict(nodeUUID string, inbound nodemgtmodels.Inbound, cfg inboundcfg.Settings) error {
+	nodeUUID = strings.TrimSpace(nodeUUID)
+	if nodeUUID == "" || inbound.Port <= 0 {
+		return nil
+	}
+	if !inbound.Enabled && EnsureApplyAllowed(nodeUUID) != nil {
+		return nil
+	}
+	row, err := fwstore.Get(nodeUUID)
+	if err != nil || row == nil {
+		return nil
+	}
+	intent, err := NormalizeIntent(fwstore.IntentFromRow(row))
+	if err != nil {
+		intent = fwstore.IntentFromRow(row)
+	}
+	if len(intent.Rules) == 0 {
+		return nil
+	}
+	listenNet := cfg.Transport
+	if strings.EqualFold(inbound.Protocol, "shadowsocks") {
+		listenNet = inboundcfg.EffectiveSSNetwork(cfg)
+	}
+	proto := ProtocolForInbound(inbound.Protocol, listenNet)
+	for _, stack := range StacksForInbound(cfg.Stack) {
+		base := v2.FirewallRule{
+			Enabled:  inbound.Enabled,
+			Action:   v2.FirewallActionAllow,
+			Protocol: proto,
+			Port:     fmt.Sprintf("%d", inbound.Port),
+			Stack:    stack,
+			Origin:   v2.FirewallOriginInbound,
+		}
+		for _, expanded := range ExpandProtocols(base) {
+			rule, nerr := NormalizeRule(expanded)
+			if nerr != nil {
+				rule = expanded
+			}
+			if err := checkManualDenyConflict(intent.Rules, rule, inbound.Port); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func clientExists(nodeUUID string) bool {
 	_, err := clients.GetClientByUUID(nodeUUID)
 	return err == nil
@@ -92,7 +205,10 @@ func replaceInboundRules(nodeUUID string, inbound nodemgtmodels.Inbound, cfg inb
 		if add {
 			return nil
 		}
-		return dropInboundRulesLocal(nodeUUID, inbound.ID)
+		return DropInboundRulesLocal(nodeUUID, inbound.ID)
+	}
+	if (!add || !inbound.Enabled) && EnsureApplyAllowed(nodeUUID) != nil {
+		return DropInboundRulesLocal(nodeUUID, inbound.ID)
 	}
 	row, err := fwstore.EnsureRow(nodeUUID)
 	if err != nil {
@@ -112,6 +228,7 @@ func replaceInboundRules(nodeUUID string, inbound nodemgtmodels.Inbound, cfg inb
 		kept = append(kept, rule)
 	}
 	intent.Rules = kept
+	changed := had
 	if add && inbound.Port > 0 {
 		listenNet := cfg.Transport
 		if strings.EqualFold(inbound.Protocol, "shadowsocks") {
@@ -136,6 +253,13 @@ func replaceInboundRules(nodeUUID string, inbound nodemgtmodels.Inbound, cfg inb
 				if err != nil {
 					return err
 				}
+				if err := checkManualDenyConflict(intent.Rules, rule, inbound.Port); err != nil {
+					return err
+				}
+				if hasExistingManualAllow(intent.Rules, rule) {
+					continue
+				}
+				changed = true
 				before := len(intent.Rules)
 				intent.Rules = UpsertRuleByIdentity(intent.Rules, rule)
 				if len(intent.Rules) > before {
@@ -143,7 +267,8 @@ func replaceInboundRules(nodeUUID string, inbound nodemgtmodels.Inbound, cfg inb
 				}
 			}
 		}
-	} else if !had {
+	}
+	if !changed {
 		return nil
 	}
 	saved, err := fwstore.SaveIntent(nodeUUID, intent)
@@ -154,7 +279,10 @@ func replaceInboundRules(nodeUUID string, inbound nodemgtmodels.Inbound, cfg inb
 	return waitApply(nodeUUID, applied, ListenHoles(nodeUUID, applied))
 }
 
-func dropInboundRulesLocal(nodeUUID, inboundID string) error {
+func DropInboundRulesLocal(nodeUUID, inboundID string) error {
+	if !clientExists(nodeUUID) {
+		return fwstore.DeleteClient(nodeUUID)
+	}
 	row, err := fwstore.Get(nodeUUID)
 	if err != nil || row == nil {
 		return err

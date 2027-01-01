@@ -163,8 +163,10 @@ func ListenForStack(stack, listen string) string {
 }
 
 func IsWildcardListen(listen string) bool {
-	switch strings.ToLower(strings.TrimSpace(listen)) {
-	case "", "*", "0.0.0.0", "::", "[::]", "0.0.0.0,::", "::,0.0.0.0":
+	s := strings.ToLower(strings.Join(strings.Fields(listen), ""))
+	s = strings.ReplaceAll(s, "[::]", "::")
+	switch s {
+	case "", "*", "0.0.0.0", "::", "0.0.0.0,::", "::,0.0.0.0":
 		return true
 	default:
 		return false

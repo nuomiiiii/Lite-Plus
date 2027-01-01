@@ -232,9 +232,12 @@ func TestSingBoxEmptyGroupsReceiveValidDirectFallback(t *testing.T) {
 }
 
 func TestSurgeWarningIdentifiesUnsupportedNodeFeatures(t *testing.T) {
-	doc, err := Render("surge", DefaultTemplate("surge"), exampleNodes()[1:], nil)
+	unsupported := []sub.Node{
+		{Name: "JP XHTTP", Protocol: "vless", Host: "jp.example.com", Port: 443, UUID: "00000000-0000-4000-8000-000000000001", Security: "reality", PublicKey: "public-key", ShortID: "ab12", Type: "xhttp"},
+	}
+	doc, err := Render("surge", DefaultTemplate("surge"), unsupported, nil)
 	require.NoError(t, err)
-	require.Equal(t, []string{"JP VLESS: unsupported by surge (vless/reality)"}, doc.Warnings)
+	require.Equal(t, []string{"JP XHTTP: unsupported by surge (vless/xhttp/reality)"}, doc.Warnings)
 	require.NotContains(t, doc.Body, "jp.example.com")
 	require.Contains(t, doc.Body, "PROXY = select, DIRECT")
 }

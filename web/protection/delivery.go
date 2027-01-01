@@ -73,6 +73,39 @@ func waitFor(requestID string, timeout time.Duration) (v2.ProtectionResultParams
 	}
 }
 
+func NodeHasActiveConfig(uuid string) (bool, error) {
+	uuid = strings.TrimSpace(uuid)
+	if uuid == "" {
+		return false, nil
+	}
+	row, err := protstore.GetConfig(uuid)
+	if err != nil {
+		return false, err
+	}
+	if row != nil && (row.Enabled || row.Revision > 0 || row.RuntimeWanted) {
+		return true, nil
+	}
+	memberships, err := protstore.ListMemberships(uuid)
+	if err != nil {
+		return false, err
+	}
+	if len(memberships) > 0 {
+		return true, nil
+	}
+	leaves, err := protstore.ListPendingLeaves(uuid)
+	if err != nil {
+		return false, err
+	}
+	if len(leaves) > 0 {
+		return true, nil
+	}
+	op, err := protstore.ActiveUpgradeOp(uuid)
+	if err != nil {
+		return false, err
+	}
+	return op != nil, nil
+}
+
 func CompleteResult(uuid string, result v2.ProtectionResultParams) {
 	if result.Capability != nil {
 		_ = protstore.SaveCapability(uuid, *result.Capability)
@@ -135,8 +168,15 @@ func CompleteReport(uuid string, report v2.ProtectionReportParams) {
 	if report.ConfigRev > 0 && cfg.Revision > 0 && report.ConfigRev < cfg.Revision {
 		return
 	}
+	if len(report.Executions) == 0 {
+		return
+	}
+	var cachedClient *models.Client
+	if cl, err := clients.GetClientByUUID(uuid); err == nil {
+		cachedClient = &cl
+	}
 	for _, hit := range report.Executions {
-		_ = ingestLocalHit(uuid, hit, report)
+		_ = ingestLocalHit(uuid, hit, report, &cfg, cachedClient)
 	}
 }
 
@@ -477,7 +517,7 @@ func finishUpgrade(uuid string, result v2.ProtectionResultParams) {
 	_ = protstore.SaveUpgradeOp(op)
 }
 
-func ingestLocalHit(uuid string, hit v2.ProtectionBanReason, report v2.ProtectionReportParams) error {
+func ingestLocalHit(uuid string, hit v2.ProtectionBanReason, report v2.ProtectionReportParams, preloadedCfg *v2.ProtectionConfig, preloadedClient *models.Client) error {
 	ip, ok := v2.NormalizeProtectionIP(hit.IP)
 	if !ok {
 		return nil
@@ -513,8 +553,13 @@ func ingestLocalHit(uuid string, hit v2.ProtectionBanReason, report v2.Protectio
 	if row.BanID == "" {
 		row.BanID = row.EventID
 	}
-	cfgRow, _ := protstore.GetConfig(uuid)
-	cfg := protstore.ConfigFromRow(cfgRow)
+	var cfg v2.ProtectionConfig
+	if preloadedCfg != nil {
+		cfg = *preloadedCfg
+	} else {
+		cfgRow, _ := protstore.GetConfig(uuid)
+		cfg = protstore.ConfigFromRow(cfgRow)
+	}
 	policy := findProtectionPolicy(cfg, hit.PolicyID)
 	if hit.GroupID != "" && (policy == nil || policy.GroupID != hit.GroupID) {
 		row.GroupID = ""
@@ -538,7 +583,7 @@ func ingestLocalHit(uuid string, hit v2.ProtectionBanReason, report v2.Protectio
 	if !inserted {
 		return nil
 	}
-	if !hitEligibleForFanout(uuid, hit, cfg, policy, ip, report) {
+	if !hitEligibleForFanout(uuid, hit, cfg, policy, ip, report, preloadedClient) {
 		return nil
 	}
 	return fanoutSharedBan(uuid, hit)
@@ -557,7 +602,7 @@ func findProtectionPolicy(cfg v2.ProtectionConfig, id string) *v2.ProtectionPoli
 	return nil
 }
 
-func hitEligibleForFanout(uuid string, hit v2.ProtectionBanReason, cfg v2.ProtectionConfig, policy *v2.ProtectionPolicy, ip string, report v2.ProtectionReportParams) bool {
+func hitEligibleForFanout(uuid string, hit v2.ProtectionBanReason, cfg v2.ProtectionConfig, policy *v2.ProtectionPolicy, ip string, report v2.ProtectionReportParams, preloadedClient *models.Client) bool {
 	if hit.GroupID == "" || policy == nil {
 		return false
 	}
@@ -565,10 +610,8 @@ func hitEligibleForFanout(uuid string, hit v2.ProtectionBanReason, cfg v2.Protec
 		return false
 	}
 	if hit.GroupID != "" {
-		if revokes, err := protstore.ListRevokes(hit.GroupID); err == nil {
-			if rev, exists := revokes[ip]; exists && hitSuperseded(parseProtectionTime(hit.CreatedAt), rev.ResetAt) {
-				return false
-			}
+		if rev, exists, err := protstore.GetRevoke(hit.GroupID, ip); err == nil && exists && hitSuperseded(parseProtectionTime(hit.CreatedAt), rev.ResetAt) {
+			return false
 		}
 	}
 	if !cfg.Enabled || !policy.Enabled || policy.Mode != v2.ProtectionModeEnforce {
@@ -581,6 +624,9 @@ func hitEligibleForFanout(uuid string, hit v2.ProtectionBanReason, cfg v2.Protec
 		if item == ip {
 			return false
 		}
+	}
+	if preloadedClient != nil {
+		return NodeSupports(*preloadedClient)
 	}
 	client, err := clients.GetClientByUUID(uuid)
 	if err != nil || !NodeSupports(client) {

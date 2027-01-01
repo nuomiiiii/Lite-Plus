@@ -65,7 +65,7 @@ type ChainUpsert struct {
 
 func (s *Store) ListChainViews(nodeUUID string) ([]ChainView, error) {
 	var chains []models.ForwardChain
-	if err := s.db.Order("created_at ASC").Find(&chains).Error; err != nil {
+	if err := s.readDB().Order("created_at ASC").Find(&chains).Error; err != nil {
 		return nil, err
 	}
 	if len(chains) == 0 {
@@ -77,11 +77,11 @@ func (s *Store) ListChainViews(nodeUUID string) ([]ChainView, error) {
 	}
 
 	var allLandings []models.ForwardLanding
-	if err := s.db.Where("chain_id IN ?", chainIDs).Order("sort_index ASC, created_at ASC").Find(&allLandings).Error; err != nil {
+	if err := s.readDB().Where("chain_id IN ?", chainIDs).Order("sort_index ASC, created_at ASC").Find(&allLandings).Error; err != nil {
 		return nil, err
 	}
 	var allLinks []models.ForwardLink
-	if err := s.db.Where("chain_id IN ?", chainIDs).Order("sort_index ASC, created_at ASC").Find(&allLinks).Error; err != nil {
+	if err := s.readDB().Where("chain_id IN ?", chainIDs).Order("sort_index ASC, created_at ASC").Find(&allLinks).Error; err != nil {
 		return nil, err
 	}
 
@@ -108,7 +108,7 @@ func (s *Store) ListChainViews(nodeUUID string) ([]ChainView, error) {
 			inboundIDs = append(inboundIDs, id)
 		}
 		var inboundRows []models.Inbound
-		if err := s.db.Select("id, name, node_uuid, protocol, port, updated_at").Where("id IN ?", inboundIDs).Find(&inboundRows).Error; err != nil {
+		if err := s.readDB().Select("id, name, node_uuid, protocol, port, updated_at").Where("id IN ?", inboundIDs).Find(&inboundRows).Error; err != nil {
 			return nil, err
 		}
 		for _, in := range inboundRows {
@@ -587,11 +587,11 @@ func assembleChainView(row models.ForwardChain, landings []models.ForwardLanding
 
 func (s *Store) chainView(row models.ForwardChain) (ChainView, error) {
 	var landings []models.ForwardLanding
-	if err := s.db.Where("chain_id = ?", row.ID).Order("sort_index ASC, created_at ASC").Find(&landings).Error; err != nil {
+	if err := s.readDB().Where("chain_id = ?", row.ID).Order("sort_index ASC, created_at ASC").Find(&landings).Error; err != nil {
 		return ChainView{}, err
 	}
 	var links []models.ForwardLink
-	if err := s.db.Where("chain_id = ?", row.ID).Order("sort_index ASC, created_at ASC").Find(&links).Error; err != nil {
+	if err := s.readDB().Where("chain_id = ?", row.ID).Order("sort_index ASC, created_at ASC").Find(&links).Error; err != nil {
 		return ChainView{}, err
 	}
 	inboundIDSet := map[string]struct{}{}
@@ -612,7 +612,7 @@ func (s *Store) chainView(row models.ForwardChain) (ChainView, error) {
 			ids = append(ids, id)
 		}
 		var inboundRows []models.Inbound
-		if err := s.db.Select("id, name, node_uuid, protocol, port, updated_at").Where("id IN ?", ids).Find(&inboundRows).Error; err != nil {
+		if err := s.readDB().Select("id, name, node_uuid, protocol, port, updated_at").Where("id IN ?", ids).Find(&inboundRows).Error; err != nil {
 			return ChainView{}, err
 		}
 		for _, in := range inboundRows {
@@ -645,7 +645,7 @@ func (s *Store) getChain(id string) (*models.ForwardChain, error) {
 		return nil, ErrNotFound
 	}
 	var row models.ForwardChain
-	err := s.db.First(&row, "id = ?", id).Error
+	err := s.readDB().First(&row, "id = ?", id).Error
 	if err != nil {
 		if err == gorm.ErrRecordNotFound {
 			return nil, ErrNotFound
@@ -1515,14 +1515,14 @@ func (s *Store) landingDial(landing *models.Inbound, cfg inboundcfg.Settings) (s
 }
 
 func (s *Store) nodeIPs(nodeUUID string) (string, string) {
-	if strings.TrimSpace(nodeUUID) == "" || !s.db.Migrator().HasTable("clients") {
+	if strings.TrimSpace(nodeUUID) == "" {
 		return "", ""
 	}
 	var row struct {
 		IPv4 string
 		IPv6 string
 	}
-	if err := s.db.Table("clients").Select("ipv4", "ipv6").Where("uuid = ?", nodeUUID).Take(&row).Error; err != nil {
+	if err := s.readDB().Table("clients").Select("ipv4", "ipv6").Where("uuid = ?", nodeUUID).Take(&row).Error; err != nil {
 		return "", ""
 	}
 	return strings.TrimSpace(row.IPv4), strings.TrimSpace(row.IPv6)

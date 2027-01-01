@@ -608,7 +608,63 @@ func TestInboundLinkWaitsForApplyFailure(t *testing.T) {
 	if !strings.Contains(text, "firewall command timed out") {
 		t.Fatal("inbound link must surface an apply timeout")
 	}
-	if !strings.Contains(text, "dropInboundRulesLocal(") || !strings.Contains(text, "clientExists(") {
+	if !strings.Contains(text, "DropInboundRulesLocal(") || !strings.Contains(text, "clientExists(") {
 		t.Fatal("unlinking an inbound for a deleted server must not wait on the agent")
+	}
+}
+
+func TestCheckManualDenyConflictCoversRangeAndWildcard(t *testing.T) {
+	candidate := v2.FirewallRule{
+		Enabled:  true,
+		Action:   v2.FirewallActionAllow,
+		Protocol: v2.FirewallProtoTCP,
+		Port:     "1500",
+		Stack:    v2.FirewallStackV4,
+		Origin:   v2.FirewallOriginInbound,
+	}
+	rangeDeny := v2.FirewallRule{
+		Enabled:  true,
+		Action:   v2.FirewallActionDeny,
+		Protocol: v2.FirewallProtoTCP,
+		Port:     "1000-2000",
+		Stack:    v2.FirewallStackV4,
+		Origin:   v2.FirewallOriginWeb,
+	}
+	if err := checkManualDenyConflict([]v2.FirewallRule{rangeDeny}, candidate, 1500); err == nil {
+		t.Fatal("enabled global port-range deny must conflict with inbound allow")
+	}
+	wildDeny := rangeDeny
+	wildDeny.Port = "*"
+	if err := checkManualDenyConflict([]v2.FirewallRule{wildDeny}, candidate, 1500); err == nil {
+		t.Fatal("enabled global wildcard deny must conflict with inbound allow")
+	}
+	scopedDeny := rangeDeny
+	scopedDeny.Source = "198.51.100.0/24"
+	if err := checkManualDenyConflict([]v2.FirewallRule{scopedDeny}, candidate, 1500); err != nil {
+		t.Fatalf("source-scoped range deny should not conflict with global allow: %v", err)
+	}
+	manualAllow := v2.FirewallRule{
+		Enabled:  true,
+		Action:   v2.FirewallActionAllow,
+		Protocol: v2.FirewallProtoTCP,
+		Port:     "1500",
+		Stack:    v2.FirewallStackV4,
+		Origin:   v2.FirewallOriginWeb,
+	}
+	if !hasExistingManualAllow([]v2.FirewallRule{manualAllow}, candidate) {
+		t.Fatal("existing enabled manual allow must be preserved and not hijacked by inbound link")
+	}
+	disabledManualAllow := manualAllow
+	disabledManualAllow.Enabled = false
+	if hasExistingManualAllow([]v2.FirewallRule{disabledManualAllow}, candidate) {
+		t.Fatal("disabled manual allow must not skip opening an enabled inbound")
+	}
+	if err := checkManualDenyConflict([]v2.FirewallRule{disabledManualAllow}, candidate, 1500); err == nil {
+		t.Fatal("enabled inbound must conflict with disabled manual allow on the same identity")
+	}
+	disabledInbound := candidate
+	disabledInbound.Enabled = false
+	if err := checkManualDenyConflict([]v2.FirewallRule{rangeDeny}, disabledInbound, 1500); err != nil {
+		t.Fatalf("disabling an inbound must not be blocked by a port-range manual deny: %v", err)
 	}
 }

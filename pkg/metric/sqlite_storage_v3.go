@@ -358,7 +358,7 @@ func (s *Store) createSQLiteV3CompatibilityObjects(ctx context.Context, tx *sql.
 		fmt.Sprintf(`CREATE TRIGGER IF NOT EXISTS %s INSTEAD OF INSERT ON %s BEGIN
 		 INSERT INTO %s (metric_name, entity_id, tags_hash, tags)
 		 VALUES (NEW.metric_name, NEW.entity_id, NEW.tags_hash, NEW.tags)
-		 ON CONFLICT(metric_name, entity_id, tags_hash) DO UPDATE SET tags = excluded.tags;
+		 ON CONFLICT(metric_name, entity_id, tags_hash) DO UPDATE SET tags = excluded.tags WHERE tags IS NOT excluded.tags;
 		 INSERT INTO %s (series_id, ts_nano, value, labels, created_at)
 		 SELECT id, NEW.ts_nano, NEW.value, NEW.labels, NEW.created_at FROM %s
 		 WHERE metric_name = NEW.metric_name AND entity_id = NEW.entity_id AND tags_hash = NEW.tags_hash
@@ -371,7 +371,7 @@ func (s *Store) createSQLiteV3CompatibilityObjects(ctx context.Context, tx *sql.
 		fmt.Sprintf(`CREATE TRIGGER IF NOT EXISTS %s INSTEAD OF INSERT ON %s BEGIN
 		 INSERT INTO %s (metric_name, entity_id, tags_hash, tags)
 		 VALUES (NEW.metric_name, NEW.entity_id, NEW.tags_hash, NEW.tags)
-		 ON CONFLICT(metric_name, entity_id, tags_hash) DO UPDATE SET tags = excluded.tags;
+		 ON CONFLICT(metric_name, entity_id, tags_hash) DO UPDATE SET tags = excluded.tags WHERE tags IS NOT excluded.tags;
 		 INSERT INTO %s
 		  (series_id, resolution_nano, bucket_nano, count, sum, sum_sq, min_val, max_val,
 		   first_val, first_ts, last_val, last_ts, digest, created_at)

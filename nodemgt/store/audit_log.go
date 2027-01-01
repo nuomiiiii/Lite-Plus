@@ -27,6 +27,7 @@ var nodemgtAuditKeys = map[string]string{
 	"nodemgt.route.upsert":             "audit.nodemgt_route_upsert",
 	"nodemgt.route.delete":             "audit.nodemgt_route_delete",
 	"nodemgt.user.upsert":              "audit.nodemgt_user_upsert",
+	"nodemgt.user.reorder":             "audit.nodemgt_user_reorder",
 	"nodemgt.user.clearIPs":            "audit.nodemgt_user_clear_ips",
 	"nodemgt.user.resetTraffic":        "audit.nodemgt_user_reset_traffic",
 	"nodemgt.user.delete":              "audit.nodemgt_user_delete",

@@ -96,7 +96,7 @@ func ReuseRootCertificate(c *gin.Context) {
 		ID string `json:"id"`
 	}
 	_ = c.ShouldBindJSON(&requested)
-	st := store.New(dbcore.GetDBInstance())
+	st := store.NewWithReadDBResolver(dbcore.GetDBInstance(), dbcore.GetReadDBInstance)
 	rows, err := st.ListRootCerts()
 	if err != nil {
 		api.RespondError(c, http.StatusInternalServerError, err.Error())

@@ -15,6 +15,7 @@ import (
 	nmmodels "github.com/nuomiiiii/lite/nodemgt/models"
 	"github.com/nuomiiiii/lite/nodemgt/ops"
 	"github.com/nuomiiiii/lite/nodemgt/store"
+	"gorm.io/gorm"
 )
 
 const (
@@ -24,11 +25,158 @@ const (
 
 func isMCPSecretKey(key string) bool {
 	switch strings.ToLower(strings.TrimSpace(key)) {
-	case "password", "ss_password", "pass", "private_key", "reality_private_key", "key_pem", "token", "secret", "cf_api_token":
+	case "password", "ss_password", "pass", "uuid", "private_key", "privatekey", "reality_private_key", "key_pem", "token", "secret", "cf_api_token":
 		return true
 	default:
 		return false
 	}
+}
+
+func mcpRejectManagedJSONKeys(rawJSON string, keys ...string) error {
+	rawJSON = strings.TrimSpace(rawJSON)
+	if rawJSON == "" {
+		return nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(rawJSON), &obj); err != nil || obj == nil {
+		return errTool("invalid JSON object")
+	}
+	for existingKey := range obj {
+		for _, k := range keys {
+			if strings.EqualFold(existingKey, k) {
+				return errTool("managed internal field " + k + " cannot be set via MCP")
+			}
+		}
+	}
+	return nil
+}
+
+func mcpChainManagedAllowed(lease models.MCPLease, allowed map[string]struct{}, chainsByID map[string]store.ChainView, rawJSON string) bool {
+	if lease.AllNodes || strings.TrimSpace(rawJSON) == "" {
+		return true
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(rawJSON), &obj); err != nil || obj == nil {
+		return false
+	}
+	chainManaged := false
+	chainID := ""
+	for k, v := range obj {
+		if strings.EqualFold(strings.TrimSpace(k), "chain_managed") {
+			switch val := v.(type) {
+			case bool:
+				chainManaged = chainManaged || val
+			case string:
+				if strings.EqualFold(strings.TrimSpace(val), "true") {
+					chainManaged = true
+				}
+			}
+		}
+		if strings.EqualFold(strings.TrimSpace(k), "chain_id") {
+			if s, ok := v.(string); ok {
+				chainID = strings.TrimSpace(s)
+			}
+		}
+	}
+	if !chainManaged {
+		return true
+	}
+	ch, ok := chainsByID[chainID]
+	return ok && mcpChainAuthorized(lease, allowed, ch)
+}
+
+func mcpChainsByID(st *store.Store, nodeUUID string) map[string]store.ChainView {
+	views, err := st.ListChainViews(nodeUUID)
+	if err != nil {
+		return nil
+	}
+	out := make(map[string]store.ChainView, len(views))
+	for _, ch := range views {
+		out[ch.ID] = ch
+	}
+	return out
+}
+
+func mcpValidateRouteRefsOnNode(st *store.Store, lease models.MCPLease, nodeUUID, ruleJSON, allowedGroupOutboundID string) error {
+	ruleJSON = strings.TrimSpace(ruleJSON)
+	if ruleJSON == "" {
+		return nil
+	}
+	var rawObj map[string]any
+	if err := json.Unmarshal([]byte(ruleJSON), &rawObj); err != nil || rawObj == nil {
+		return errTool("invalid route rule_json")
+	}
+	normKeys := make(map[string]string, len(rawObj))
+	var inboundID, outboundID, primaryOutbound, backupOutbound string
+	for k, v := range rawObj {
+		nk := strings.ToLower(strings.TrimSpace(k))
+		if _, dup := normKeys[nk]; dup {
+			return errTool("duplicate case-folded key in route rule_json: " + nk)
+		}
+		normKeys[nk] = k
+		switch nk {
+		case "inbound_id", "outbound_id", "primary_outbound_id", "backup_outbound_id":
+			if v == nil {
+				continue
+			}
+			s, ok := v.(string)
+			if !ok {
+				return errTool("route field " + nk + " must be a string")
+			}
+			s = strings.TrimSpace(s)
+			switch nk {
+			case "inbound_id":
+				inboundID = s
+			case "outbound_id":
+				outboundID = s
+			case "primary_outbound_id":
+				primaryOutbound = s
+			case "backup_outbound_id":
+				backupOutbound = s
+			}
+		}
+	}
+	if inboundID != "" {
+		in, err := st.GetInbound(inboundID)
+		if err != nil {
+			return errTool("referenced inbound not found")
+		}
+		if strings.TrimSpace(in.NodeUUID) != strings.TrimSpace(nodeUUID) {
+			return errTool("referenced inbound belongs to an unauthorized node")
+		}
+		if err := mcpCheckInboundChains(st, lease, in); err != nil {
+			return err
+		}
+	}
+	checkOutbound := func(outID string, allowExistingGroup bool) error {
+		if outID == "" || strings.EqualFold(outID, "direct") || strings.EqualFold(outID, "block") {
+			return nil
+		}
+		if st.ChainManagedOutbound(outID) {
+			return errTool("referenced outbound is internally managed")
+		}
+		if st.RouteManagedOutbound(outID) && (!allowExistingGroup || allowedGroupOutboundID == "" || outID != allowedGroupOutboundID) {
+			return errTool("referenced outbound is internally managed")
+		}
+		out, err := st.GetOutbound(outID)
+		if err != nil {
+			return errTool("referenced outbound not found")
+		}
+		if strings.TrimSpace(out.NodeUUID) != strings.TrimSpace(nodeUUID) {
+			return errTool("referenced outbound belongs to an unauthorized node")
+		}
+		return nil
+	}
+	if err := checkOutbound(outboundID, true); err != nil {
+		return err
+	}
+	if err := checkOutbound(primaryOutbound, false); err != nil {
+		return err
+	}
+	if err := checkOutbound(backupOutbound, false); err != nil {
+		return err
+	}
+	return nil
 }
 
 func maskMCPJSONValue(v any) any {
@@ -65,12 +213,12 @@ func maskMCPJSONString(raw string) string {
 	}
 	var parsed any
 	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
-		return raw
+		return mcpMaskedSecret
 	}
 	masked := maskMCPJSONValue(parsed)
 	encoded, err := json.Marshal(masked)
 	if err != nil {
-		return raw
+		return mcpMaskedSecret
 	}
 	return string(encoded)
 }
@@ -94,6 +242,26 @@ func redactMCPCert(row nmmodels.Certificate) nmmodels.Certificate {
 func redactMCPSubscription(row nmmodels.Subscription) nmmodels.Subscription {
 	if strings.TrimSpace(row.Token) != "" {
 		row.Token = mcpMaskedSecret
+	}
+	if strings.TrimSpace(row.ExtraURLs) != "" {
+		row.ExtraURLs = mcpMaskedSecret
+	}
+	return row
+}
+
+func redactMCPUserView(row store.UserView) store.UserView {
+	if strings.TrimSpace(row.UUID) != "" {
+		row.UUID = mcpMaskedSecret
+	}
+	if len(row.ExtraLinks) > 0 {
+		copied := make([]nmmodels.UserExtraLink, len(row.ExtraLinks))
+		for i, link := range row.ExtraLinks {
+			if strings.TrimSpace(link.Value) != "" {
+				link.Value = mcpMaskedSecret
+			}
+			copied[i] = link
+		}
+		row.ExtraLinks = copied
 	}
 	return row
 }
@@ -222,7 +390,8 @@ func callNodemgtTool(c *gin.Context, lease models.MCPLease, name string, args ma
 	if c != nil && c.Request != nil {
 		ctx = c.Request.Context()
 	}
-	st := store.New(mcpNodemgtDB())
+	wdb := mcpNodemgtDB()
+	st := store.NewWithReadDBResolver(wdb, func() *gorm.DB { return dbcore.ReadDBFor(wdb) })
 	switch name {
 	case "nodemgt_overview":
 		return mcpNodemgtOverview(lease, st, stringArg(args, "node_uuid"))
@@ -405,15 +574,19 @@ func mcpNodemgtOverview(lease models.MCPLease, st *store.Store, nodeUUID string)
 			filteredInbounds = append(filteredInbounds, redactMCPInbound(row))
 		}
 	}
+	chainsByID := make(map[string]store.ChainView, len(chains))
+	for _, ch := range chains {
+		chainsByID[ch.ID] = ch
+	}
 	filteredOutbounds := make([]nmmodels.Outbound, 0, len(outbounds))
 	for _, row := range outbounds {
-		if mcpNodeAllowed(lease, allowed, row.NodeUUID) {
+		if mcpNodeAllowed(lease, allowed, row.NodeUUID) && mcpChainManagedAllowed(lease, allowed, chainsByID, row.SettingsJSON) {
 			filteredOutbounds = append(filteredOutbounds, redactMCPOutbound(row))
 		}
 	}
 	filteredRoutes := make([]nmmodels.Route, 0, len(routes))
 	for _, row := range routes {
-		if mcpNodeAllowed(lease, allowed, row.NodeUUID) {
+		if mcpNodeAllowed(lease, allowed, row.NodeUUID) && mcpChainManagedAllowed(lease, allowed, chainsByID, row.RuleJSON) {
 			filteredRoutes = append(filteredRoutes, row)
 		}
 	}
@@ -471,6 +644,7 @@ func mcpNodemgtInbounds(c *gin.Context, lease models.MCPLease, st *store.Store, 
 	case "upsert":
 		id := strings.TrimSpace(stringArg(args, "id"))
 		var row nmmodels.Inbound
+		prevNodeUUID := ""
 		if id != "" {
 			existing, err := st.GetInbound(id)
 			if err != nil {
@@ -479,6 +653,10 @@ func mcpNodemgtInbounds(c *gin.Context, lease models.MCPLease, st *store.Store, 
 			if err := mcpRequireNode(lease, existing.NodeUUID); err != nil {
 				return nil, err
 			}
+			if err := mcpCheckInboundChains(st, lease, existing); err != nil {
+				return nil, err
+			}
+			prevNodeUUID = existing.NodeUUID
 			row = *existing
 		}
 		if v := strings.TrimSpace(stringArg(args, "node_uuid")); v != "" {
@@ -523,6 +701,9 @@ func mcpNodemgtInbounds(c *gin.Context, lease models.MCPLease, st *store.Store, 
 			return nil, errTool(err.Error())
 		}
 		opID, _ := mcpPushNodeConfig(st, row.NodeUUID)
+		if prevNodeUUID != "" && prevNodeUUID != row.NodeUUID {
+			_, _ = mcpPushNodeConfig(st, prevNodeUUID)
+		}
 		mcpNodemgtAudit(c, lease, "inbound.upsert", row.Name, row.NodeUUID)
 		return gin.H{"inbound": redactMCPInbound(row), "operation_id": opID}, nil
 	case "delete":
@@ -537,15 +718,59 @@ func mcpNodemgtInbounds(c *gin.Context, lease models.MCPLease, st *store.Store, 
 		if err := mcpRequireNode(lease, existing.NodeUUID); err != nil {
 			return nil, err
 		}
+		if err := mcpCheckInboundChains(st, lease, existing); err != nil {
+			return nil, err
+		}
+		affected, err := st.DetachInboundChains(id)
+		if err != nil {
+			return nil, errTool(err.Error())
+		}
 		if err := st.DeleteInbound(id); err != nil {
 			return nil, errTool(err.Error())
 		}
 		opID, _ := mcpPushNodeConfig(st, existing.NodeUUID)
+		for _, peer := range affected {
+			if peer != "" && peer != existing.NodeUUID {
+				_, _ = mcpPushNodeConfig(st, peer)
+			}
+		}
 		mcpNodemgtAudit(c, lease, "inbound.delete", existing.Name, existing.NodeUUID)
 		return gin.H{"deleted": true, "id": id, "operation_id": opID}, nil
 	default:
 		return nil, errTool("action must be list, upsert, or delete")
 	}
+}
+
+func mcpCheckInboundChains(st *store.Store, lease models.MCPLease, existing *nmmodels.Inbound) error {
+	if existing == nil || lease.AllNodes {
+		return nil
+	}
+	views, err := st.ListChainViews(existing.NodeUUID)
+	if err != nil {
+		return err
+	}
+	allowed := mcpAuthorizedNodeSet(lease)
+	for _, ch := range views {
+		attached := false
+		for _, src := range ch.Sources {
+			if src.SourceInboundID == existing.ID {
+				attached = true
+				break
+			}
+		}
+		if !attached {
+			for _, landing := range ch.Landings {
+				if landing.LandingInboundID == existing.ID {
+					attached = true
+					break
+				}
+			}
+		}
+		if attached && !mcpChainAuthorized(lease, allowed, ch) {
+			return errTool("inbound is attached to a chain touching unauthorized nodes")
+		}
+	}
+	return nil
 }
 
 func mcpNodemgtOutbounds(ctx context.Context, c *gin.Context, lease models.MCPLease, st *store.Store, args map[string]any) (any, error) {
@@ -563,9 +788,13 @@ func mcpNodemgtOutbounds(ctx context.Context, c *gin.Context, lease models.MCPLe
 			return nil, err
 		}
 		allowed := mcpAuthorizedNodeSet(lease)
+		var chainsByID map[string]store.ChainView
+		if !lease.AllNodes {
+			chainsByID = mcpChainsByID(st, nodeUUID)
+		}
 		out := make([]nmmodels.Outbound, 0, len(rows))
 		for _, row := range rows {
-			if mcpNodeAllowed(lease, allowed, row.NodeUUID) {
+			if mcpNodeAllowed(lease, allowed, row.NodeUUID) && mcpChainManagedAllowed(lease, allowed, chainsByID, row.SettingsJSON) {
 				out = append(out, redactMCPOutbound(row))
 			}
 		}
@@ -573,6 +802,7 @@ func mcpNodemgtOutbounds(ctx context.Context, c *gin.Context, lease models.MCPLe
 	case "upsert":
 		id := strings.TrimSpace(stringArg(args, "id"))
 		var row nmmodels.Outbound
+		prevNodeUUID := ""
 		if id != "" {
 			existing, err := st.GetOutbound(id)
 			if err != nil {
@@ -581,6 +811,10 @@ func mcpNodemgtOutbounds(ctx context.Context, c *gin.Context, lease models.MCPLe
 			if err := mcpRequireNode(lease, existing.NodeUUID); err != nil {
 				return nil, err
 			}
+			if st.ChainManagedOutbound(id) || st.RouteManagedOutbound(id) {
+				return nil, errTool("managed outbound cannot be modified directly")
+			}
+			prevNodeUUID = existing.NodeUUID
 			row = *existing
 		}
 		if v := strings.TrimSpace(stringArg(args, "node_uuid")); v != "" {
@@ -602,6 +836,9 @@ func mcpNodemgtOutbounds(ctx context.Context, c *gin.Context, lease models.MCPLe
 			row.Protocol = v
 		}
 		if v, ok := args["settings_json"].(string); ok {
+			if err := mcpRejectManagedJSONKeys(v, "chain_managed", "route_managed", "chain_group", "chain_id"); err != nil {
+				return nil, err
+			}
 			row.SettingsJSON = v
 		}
 		if b := boolPtrArg(args, "enabled"); b != nil {
@@ -613,6 +850,9 @@ func mcpNodemgtOutbounds(ctx context.Context, c *gin.Context, lease models.MCPLe
 			return nil, errTool(err.Error())
 		}
 		opID, _ := mcpPushNodeConfig(st, row.NodeUUID)
+		if prevNodeUUID != "" && prevNodeUUID != row.NodeUUID {
+			_, _ = mcpPushNodeConfig(st, prevNodeUUID)
+		}
 		mcpNodemgtAudit(c, lease, "outbound.upsert", row.Name, row.NodeUUID)
 		return gin.H{"outbound": redactMCPOutbound(row), "operation_id": opID}, nil
 	case "delete":
@@ -644,6 +884,12 @@ func mcpNodemgtOutbounds(ctx context.Context, c *gin.Context, lease models.MCPLe
 		}
 		if err := mcpRequireNode(lease, out.NodeUUID); err != nil {
 			return nil, err
+		}
+		if !lease.AllNodes {
+			allowed := mcpAuthorizedNodeSet(lease)
+			if !mcpChainManagedAllowed(lease, allowed, mcpChainsByID(st, out.NodeUUID), out.SettingsJSON) {
+				return nil, errTool("outbound belongs to a chain touching unauthorized nodes")
+			}
 		}
 		tag := strings.TrimSpace(out.Name)
 		if tag == "" {
@@ -683,9 +929,13 @@ func mcpNodemgtRoutes(c *gin.Context, lease models.MCPLease, st *store.Store, ar
 			return nil, err
 		}
 		allowed := mcpAuthorizedNodeSet(lease)
+		var chainsByID map[string]store.ChainView
+		if !lease.AllNodes {
+			chainsByID = mcpChainsByID(st, nodeUUID)
+		}
 		out := make([]nmmodels.Route, 0, len(rows))
 		for _, row := range rows {
-			if mcpNodeAllowed(lease, allowed, row.NodeUUID) {
+			if mcpNodeAllowed(lease, allowed, row.NodeUUID) && mcpChainManagedAllowed(lease, allowed, chainsByID, row.RuleJSON) {
 				out = append(out, row)
 			}
 		}
@@ -693,6 +943,7 @@ func mcpNodemgtRoutes(c *gin.Context, lease models.MCPLease, st *store.Store, ar
 	case "upsert":
 		id := strings.TrimSpace(stringArg(args, "id"))
 		var row nmmodels.Route
+		prevNodeUUID := ""
 		if id != "" {
 			existing, err := st.GetRoute(id)
 			if err != nil {
@@ -701,6 +952,10 @@ func mcpNodemgtRoutes(c *gin.Context, lease models.MCPLease, st *store.Store, ar
 			if err := mcpRequireNode(lease, existing.NodeUUID); err != nil {
 				return nil, err
 			}
+			if st.ChainManagedRoute(id) {
+				return nil, errTool("chain-managed route cannot be modified directly")
+			}
+			prevNodeUUID = existing.NodeUUID
 			row = *existing
 		}
 		if v := strings.TrimSpace(stringArg(args, "node_uuid")); v != "" {
@@ -718,18 +973,35 @@ func mcpNodemgtRoutes(c *gin.Context, lease models.MCPLease, st *store.Store, ar
 		if _, has := args["priority"]; has {
 			row.Priority = int(int64Arg(args, "priority"))
 		}
+		allowedGroupOutboundID := ""
 		if v, ok := args["rule_json"].(string); ok {
+			if err := mcpRejectManagedJSONKeys(v, "chain_managed", "route_managed", "chain_id", "group_outbound_id"); err != nil {
+				return nil, err
+			}
 			row.RuleJSON = v
+		} else if id != "" && row.NodeUUID == prevNodeUUID {
+			var existingRule map[string]any
+			if json.Unmarshal([]byte(row.RuleJSON), &existingRule) == nil {
+				if g, ok := existingRule["group_outbound_id"].(string); ok {
+					allowedGroupOutboundID = strings.TrimSpace(g)
+				}
+			}
+		}
+		if err := mcpValidateRouteRefsOnNode(st, lease, row.NodeUUID, row.RuleJSON, allowedGroupOutboundID); err != nil {
+			return nil, err
 		}
 		if b := boolPtrArg(args, "enabled"); b != nil {
 			row.Enabled = *b
 		} else if id == "" {
 			row.Enabled = true
 		}
-		if err := st.UpsertRoute(&row); err != nil {
+		if err := st.UpsertUserRoute(&row); err != nil {
 			return nil, errTool(err.Error())
 		}
 		opID, _ := mcpPushNodeConfig(st, row.NodeUUID)
+		if prevNodeUUID != "" && prevNodeUUID != row.NodeUUID {
+			_, _ = mcpPushNodeConfig(st, prevNodeUUID)
+		}
 		mcpNodemgtAudit(c, lease, "route.upsert", row.Name, row.NodeUUID)
 		return gin.H{"route": row, "operation_id": opID}, nil
 	case "delete":
@@ -759,17 +1031,26 @@ func mcpChainAuthorized(lease models.MCPLease, allowed map[string]struct{}, view
 	if lease.AllNodes {
 		return true
 	}
+	hasEndpoint := false
+	if home := strings.TrimSpace(view.HomeNodeUUID); home != "" {
+		hasEndpoint = true
+		if !mcpNodeAllowed(lease, allowed, home) {
+			return false
+		}
+	}
 	for _, s := range view.Sources {
+		hasEndpoint = true
 		if !mcpNodeAllowed(lease, allowed, s.SourceNodeUUID) {
 			return false
 		}
 	}
 	for _, l := range view.Landings {
+		hasEndpoint = true
 		if !mcpNodeAllowed(lease, allowed, l.LandingNodeUUID) {
 			return false
 		}
 	}
-	return len(view.Sources) > 0 || len(view.Landings) > 0
+	return hasEndpoint
 }
 
 func mcpNodemgtChains(ctx context.Context, c *gin.Context, lease models.MCPLease, st *store.Store, args map[string]any) (any, error) {
@@ -813,6 +1094,9 @@ func mcpNodemgtChains(ctx context.Context, c *gin.Context, lease models.MCPLease
 				return nil, errTool(err.Error())
 			}
 			if err := mcpRequireNode(lease, in.NodeUUID); err != nil {
+				return nil, err
+			}
+			if err := mcpCheckInboundChains(st, lease, in); err != nil {
 				return nil, err
 			}
 		}
@@ -894,7 +1178,9 @@ func mcpNodemgtChains(ctx context.Context, c *gin.Context, lease models.MCPLease
 				var members []*nmmodels.Outbound
 				for _, mID := range s.MemberIDs {
 					if m, err := st.GetOutbound(strings.TrimSpace(mID)); err == nil && m != nil {
-						members = append(members, m)
+						if strings.TrimSpace(m.NodeUUID) == strings.TrimSpace(rootOut.NodeUUID) && mcpNodeAllowed(lease, allowed, m.NodeUUID) {
+							members = append(members, m)
+						}
 					}
 				}
 				if len(members) > 0 {
@@ -993,7 +1279,11 @@ func mcpNodemgtUsers(c *gin.Context, lease models.MCPLease, st *store.Store, arg
 		if err != nil {
 			return nil, err
 		}
-		return gin.H{"users": rows}, nil
+		out := make([]store.UserView, 0, len(rows))
+		for _, row := range rows {
+			out = append(out, redactMCPUserView(row))
+		}
+		return gin.H{"users": out}, nil
 	case "upsert":
 		id := strings.TrimSpace(stringArg(args, "id"))
 		var row nmmodels.NodeUser

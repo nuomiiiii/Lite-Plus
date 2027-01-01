@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"math"
@@ -41,6 +42,12 @@ func toolDescriptors() []gin.H {
 		tool("get_authorization", "Current MCP lease without secrets", gin.H{"type": "object", "additionalProperties": false, "properties": gin.H{}}),
 		tool("list_agents", "Authorized nodes with their IPv4 and IPv6 addresses", objectSchema(gin.H{"q": schema("q", "string", false)}, nil)),
 		tool("get_agent", "Authorized node details with its IPv4 and IPv6 addresses", objectSchema(gin.H{"agent_uuid": agentUUID}, []string{"agent_uuid"})),
+		tool("get_node_metrics", "Latest real-time CPU, RAM, disk, load, network, and uptime snapshot for an authorized node", objectSchema(gin.H{"agent_uuid": agentUUID}, []string{"agent_uuid"})),
+		tool("get_node_traffic", "Current billing-cycle traffic usage, limit, and reset schedule for an authorized node", objectSchema(gin.H{"agent_uuid": agentUUID}, []string{"agent_uuid"})),
+		tool("get_ping_stats", "Recent probe latency and packet-loss statistics for an authorized node", objectSchema(gin.H{
+			"agent_uuid": agentUUID,
+			"hours":      schema("hours (1-168, default 1)", "integer", false),
+		}, []string{"agent_uuid"})),
 		tool("exec", "Run a shell command on an authorized node", objectSchema(gin.H{
 			"agent_uuid":      agentUUID,
 			"command":         schema("command", "string", true),
@@ -152,6 +159,20 @@ func callTool(c *gin.Context, lease models.MCPLease, name string, args map[strin
 		return listAuthorizedAgents(lease, stringArg(args, "q"))
 	case "get_agent":
 		return getAuthorizedAgent(lease, stringArg(args, "agent_uuid"))
+	case "get_node_metrics":
+		return getNodeMetricsTool(lease, stringArg(args, "agent_uuid"))
+	case "get_node_traffic":
+		reqCtx := context.Background()
+		if c != nil && c.Request != nil {
+			reqCtx = c.Request.Context()
+		}
+		return getNodeTrafficTool(reqCtx, lease, stringArg(args, "agent_uuid"), now)
+	case "get_ping_stats":
+		reqCtx := context.Background()
+		if c != nil && c.Request != nil {
+			reqCtx = c.Request.Context()
+		}
+		return getPingStatsTool(reqCtx, lease, args, now)
 	case "exec":
 		return execTool(lease, args, now)
 	case "get_operation":
@@ -448,7 +469,20 @@ func cancelOperationTool(lease models.MCPLease, operationID string) (any, error)
 		}
 		return gin.H{"operation_id": op.ID, "status": op.State, "accepted_at": now.Format(time.RFC3339)}, nil
 	}
-	_ = database().Model(&op).Updates(map[string]any{"state": opCancelRequested}).Error
+	if op.FinishedAt != nil {
+		return gin.H{"operation_id": op.ID, "status": op.State, "accepted_at": now.Format(time.RFC3339)}, nil
+	}
+	res := database().Model(&models.MCPOperation{}).
+		Where("id = ? AND finished_at IS NULL", op.ID).
+		Updates(map[string]any{"state": opCancelRequested})
+	if res.Error != nil {
+		return nil, res.Error
+	}
+	if res.RowsAffected == 0 {
+		if reloaded, loadErr := loadOperation(lease.ID, operationID); loadErr == nil {
+			return gin.H{"operation_id": reloaded.ID, "status": reloaded.State, "accepted_at": now.Format(time.RFC3339)}, nil
+		}
+	}
 	agent_runtime.DispatchV2Event(op.AgentUUID, v2.MethodAgentMCPCancel, v2.MCPCancelParams{
 		OperationID: op.ID,
 		LeaseID:     lease.ID,
@@ -748,11 +782,9 @@ func fileTool(lease models.MCPLease, fileType string, args map[string]any, now t
 	rawOutput := updated.Output
 	truncated := updated.Truncated
 	if fileType == "file.download.read" {
-		if transient, transientTruncated, ok := peekTransientOutput(op.ID); ok {
+		if transient, transientTruncated, ok := takeTransientOutput(op.ID); ok {
 			rawOutput = transient
 			truncated = truncated || transientTruncated
-		} else if updated.State == opSucceeded && downloadReadOmitted(updated.Output) {
-			return nil, errTool("download chunk is no longer available; read it again")
 		}
 	}
 	if truncated {
@@ -850,6 +882,11 @@ func downloadKey(leaseID, downloadID string) string {
 	return leaseID + "\n" + downloadID
 }
 
+const (
+	maxMCPDownloadRefsPerLease = 32
+	mcpDownloadRefIdleTTL      = 30 * time.Minute
+)
+
 func rememberDownload(leaseID, agentUUID, downloadID string, expiresAt time.Time) {
 	leaseID = strings.TrimSpace(leaseID)
 	downloadID = strings.TrimSpace(downloadID)
@@ -858,11 +895,29 @@ func rememberDownload(leaseID, agentUUID, downloadID string, expiresAt time.Time
 		return
 	}
 	now := time.Now().UTC()
+	cappedExpiry := now.Add(mcpDownloadRefIdleTTL)
+	if expiresAt.IsZero() || expiresAt.After(cappedExpiry) {
+		expiresAt = cappedExpiry
+	}
 	mcpDLMu.Lock()
+	leaseCount := 0
+	var oldestKey string
+	var oldestExpiry time.Time
 	for k, existing := range mcpDLs {
 		if !existing.ExpiresAt.After(now) {
 			delete(mcpDLs, k)
+			continue
 		}
+		if existing.LeaseID == leaseID {
+			leaseCount++
+			if oldestKey == "" || existing.ExpiresAt.Before(oldestExpiry) {
+				oldestKey = k
+				oldestExpiry = existing.ExpiresAt
+			}
+		}
+	}
+	if leaseCount >= maxMCPDownloadRefsPerLease && oldestKey != "" {
+		delete(mcpDLs, oldestKey)
 	}
 	mcpDLs[downloadKey(leaseID, downloadID)] = mcpDownloadRef{
 		LeaseID:   leaseID,
@@ -999,10 +1054,15 @@ func boolArgNamed(args map[string]any, key string) bool {
 	return raw
 }
 
+const maxToolDurationSeconds = HardMaxDurationMinutes * 60
+
 func durationArg(args map[string]any, key string, fallback time.Duration) time.Duration {
 	seconds := intArg(args, key)
 	if seconds <= 0 {
 		return fallback
+	}
+	if seconds > maxToolDurationSeconds {
+		seconds = maxToolDurationSeconds
 	}
 	return time.Duration(seconds) * time.Second
 }

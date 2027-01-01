@@ -48,6 +48,7 @@ func TestMCPNodemgtEnforcesLeaseNodeAuthorization(t *testing.T) {
 	if err := db.AutoMigrate(
 		&nmmodels.Inbound{},
 		&nmmodels.ForwardChain{},
+		&nmmodels.ForwardLanding{},
 		&nmmodels.ForwardLink{},
 		&nmmodels.Outbound{},
 		&nmmodels.Route{},
@@ -106,6 +107,173 @@ func TestMCPNodemgtEnforcesLeaseNodeAuthorization(t *testing.T) {
 		t.Fatalf("expected unauthorized error deleting node-b inbound, got %v", err)
 	}
 
+	// Reverse chain linking authorized entry node-a to unauthorized home node-b
+	// must NOT be visible or deletable by a lease scoped only to node-a.
+	revChain := nmmodels.ForwardChain{ID: "rev-chain-ab", Name: "home-rev", Mode: "reverse", HomeNodeUUID: "node-b", Enabled: true}
+	if err := db.Create(&revChain).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&nmmodels.ForwardLink{ID: "rev-link-ab", ChainID: revChain.ID, SourceInboundID: inA.ID}).Error; err != nil {
+		t.Fatal(err)
+	}
+	chainRes, err := callNodemgtTool(nil, scopedLease, "nodemgt_chains", map[string]any{"action": "list"})
+	if err != nil {
+		t.Fatalf("scoped chain list failed: %v", err)
+	}
+	chains := chainRes.(gin.H)["chains"].([]store.ChainView)
+	if len(chains) != 0 {
+		t.Fatalf("scoped lease leaked reverse chain with unauthorized home_node_uuid: %+v", chains)
+	}
+	if _, err := callNodemgtTool(nil, scopedLease, "nodemgt_chains", map[string]any{"action": "delete", "id": revChain.ID}); err == nil || !strings.Contains(err.Error(), "unauthorized") {
+		t.Fatalf("expected unauthorized error deleting reverse chain with unauthorized home_node_uuid, got %v", err)
+	}
+	if _, err := callNodemgtTool(nil, scopedLease, "nodemgt_inbounds", map[string]any{"action": "delete", "id": inA.ID}); err == nil || !strings.Contains(err.Error(), "unauthorized") {
+		t.Fatalf("expected unauthorized error deleting inbound attached to cross-node chain, got %v", err)
+	}
+
+	// Scoped lease on node-a cannot craft group_outbound_id to cascade-delete an outbound on node-b.
+	outB := nmmodels.Outbound{NodeUUID: "node-b", Core: nmmodels.CoreXray, Name: "out-b", Protocol: "socks", Enabled: true}
+	if err := st.UpsertOutbound(&outB); err != nil {
+		t.Fatal(err)
+	}
+	outA := nmmodels.Outbound{NodeUUID: "node-a", Core: nmmodels.CoreXray, Name: "out-a", Protocol: "socks", Enabled: true}
+	if err := st.UpsertOutbound(&outA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := callNodemgtTool(nil, scopedLease, "nodemgt_routes", map[string]any{
+		"action":    "upsert",
+		"node_uuid": "node-a",
+		"name":      "evil-cascade",
+		"rule_json": fmt.Sprintf(`{"outbound_id":%q,"group_outbound_id":%q}`, outA.ID, outB.ID),
+	}); err == nil {
+		t.Fatal("expected error when MCP route sets managed field group_outbound_id")
+	}
+	// Even if a route in DB references a cross-node outbound as group_outbound_id, DeleteOutbound must not delete node-b's outbound.
+	badRoute := nmmodels.Route{
+		NodeUUID: "node-a",
+		Name:     "legacy-cross-node",
+		RuleJSON: fmt.Sprintf(`{"outbound_id":%q,"group_outbound_id":%q}`, outA.ID, outB.ID),
+		Enabled:  true,
+	}
+	if err := st.UpsertRoute(&badRoute); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteOutbound(outA.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GetOutbound(outB.ID); err != nil {
+		t.Fatalf("node-b outbound was cascade-deleted via node-a route: %v", err)
+	}
+
+	// Managed outbound on node-a belonging to unauthorized cross-node chain must be hidden, immutable, and non-probeable.
+	managedOutA := nmmodels.Outbound{
+		NodeUUID:     "node-a",
+		Core:         nmmodels.CoreXray,
+		Name:         "chain-hop",
+		Protocol:     "vless",
+		SettingsJSON: fmt.Sprintf(`{"chain_managed":true,"chain_id":%q,"uuid":"secret-relay-uuid"}`, revChain.ID),
+		Enabled:      true,
+	}
+	if err := st.UpsertOutbound(&managedOutA); err != nil {
+		t.Fatal(err)
+	}
+	outListRes, err := callNodemgtTool(nil, scopedLease, "nodemgt_outbounds", map[string]any{"action": "list"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range outListRes.(gin.H)["outbounds"].([]nmmodels.Outbound) {
+		if row.ID == managedOutA.ID {
+			t.Fatal("scoped lease leaked chain_managed outbound belonging to unauthorized chain")
+		}
+	}
+	if _, err := callNodemgtTool(nil, scopedLease, "nodemgt_outbounds", map[string]any{
+		"action":        "upsert",
+		"id":            managedOutA.ID,
+		"settings_json": `{}`,
+	}); err == nil {
+		t.Fatal("scoped lease must not modify chain_managed outbound")
+	}
+	if _, err := callNodemgtTool(nil, scopedLease, "nodemgt_outbounds", map[string]any{
+		"action": "test",
+		"id":     managedOutA.ID,
+	}); err == nil {
+		t.Fatal("scoped lease must not probe unauthorized chain_managed outbound")
+	}
+	// Case-folded managed JSON keys and malformed JSON must be rejected.
+	if _, err := callNodemgtTool(nil, scopedLease, "nodemgt_outbounds", map[string]any{
+		"action":        "upsert",
+		"node_uuid":     "node-a",
+		"name":          "sneaky-managed",
+		"protocol":      "socks",
+		"settings_json": `{"Chain_Managed":true,"Chain_ID":"x"}`,
+	}); err == nil {
+		t.Fatal("expected error for case-folded Chain_Managed key")
+	}
+	// Scoped lease cannot bind a route on node-a to a chain_managed outbound or cross-node chain inbound.
+	if _, err := callNodemgtTool(nil, scopedLease, "nodemgt_routes", map[string]any{
+		"action":    "upsert",
+		"node_uuid": "node-a",
+		"name":      "bind-hidden-chain-out",
+		"rule_json": fmt.Sprintf(`{"outbound_id":%q}`, managedOutA.ID),
+	}); err == nil {
+		t.Fatal("expected error binding route to chain_managed outbound")
+	}
+	if _, err := callNodemgtTool(nil, scopedLease, "nodemgt_routes", map[string]any{
+		"action":    "upsert",
+		"node_uuid": "node-a",
+		"name":      "bind-chain-inbound",
+		"rule_json": fmt.Sprintf(`{"inbound_id":%q,"outbound_id":"direct"}`, inA.ID),
+	}); err == nil {
+		t.Fatal("expected error binding route to inbound attached to unauthorized cross-node chain")
+	}
+	// Duplicate case-folded keys in route rule_json must not bypass validation.
+	if _, err := callNodemgtTool(nil, scopedLease, "nodemgt_routes", map[string]any{
+		"action":    "upsert",
+		"node_uuid": "node-a",
+		"name":      "case-fold-bypass",
+		"rule_json": fmt.Sprintf(`{"inbound_id":%q,"INBOUND_ID":"","outbound_id":"block"}`, inA.ID),
+	}); err == nil {
+		t.Fatal("expected error for duplicate case-folded inbound_id key in route rule_json")
+	}
+	// Scoped lease cannot create a chain referencing an inbound already bound to an unauthorized cross-node chain.
+	inA2 := nmmodels.Inbound{NodeUUID: "node-a", Core: nmmodels.CoreSingBox, Name: "in-a2", Protocol: "socks", Listen: "0.0.0.0", Port: 1082, Enabled: true}
+	if err := st.UpsertInbound(&inA2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := callNodemgtTool(nil, scopedLease, "nodemgt_chains", map[string]any{
+		"action":              "upsert",
+		"name":                "hijack-chain",
+		"source_inbound_ids":  []any{inA2.ID},
+		"landing_inbound_ids": []any{inA.ID},
+	}); err == nil {
+		t.Fatal("expected error creating chain referencing inbound attached to unauthorized cross-node chain")
+	}
+	// Partial MCP update on an existing HA failover route (toggling enabled without passing rule_json) must succeed.
+	outA1 := nmmodels.Outbound{NodeUUID: "node-a", Core: nmmodels.CoreXray, Name: "out-a1", Protocol: "socks", Enabled: true}
+	outA2 := nmmodels.Outbound{NodeUUID: "node-a", Core: nmmodels.CoreXray, Name: "out-a2", Protocol: "socks", Enabled: true}
+	if err := st.UpsertOutbound(&outA1); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertOutbound(&outA2); err != nil {
+		t.Fatal(err)
+	}
+	haRoute := nmmodels.Route{
+		NodeUUID: "node-a",
+		Name:     "ha-route",
+		RuleJSON: fmt.Sprintf(`{"strategy":"failover","primary_outbound_id":%q,"backup_outbound_id":%q}`, outA1.ID, outA2.ID),
+		Enabled:  true,
+	}
+	if err := st.UpsertUserRoute(&haRoute); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := callNodemgtTool(nil, scopedLease, "nodemgt_routes", map[string]any{
+		"action":  "upsert",
+		"id":      haRoute.ID,
+		"enabled": false,
+	}); err != nil {
+		t.Fatalf("partial MCP update on existing HA failover route should succeed: %v", err)
+	}
+
 	// Scoped lease cannot manage global users without AllNodes.
 	if _, err := callNodemgtTool(nil, scopedLease, "nodemgt_users", map[string]any{"action": "list"}); err == nil || !strings.Contains(err.Error(), "all-nodes") {
 		t.Fatalf("expected all-nodes error on nodemgt_users, got %v", err)
@@ -132,9 +300,17 @@ func TestMCPNodemgtRedactsSecretsAndPayloads(t *testing.T) {
 	if err := db.AutoMigrate(
 		&nmmodels.Inbound{},
 		&nmmodels.ForwardChain{},
+		&nmmodels.ForwardLanding{},
 		&nmmodels.ForwardLink{},
 		&nmmodels.Outbound{},
 		&nmmodels.Subscription{},
+		&nmmodels.NodeUser{},
+		&nmmodels.Credential{},
+		&nmmodels.Grant{},
+		&nmmodels.Assignment{},
+		&nmmodels.UserIP{},
+		&nmmodels.UserExtraLink{},
+		&nmmodels.Plan{},
 		&nmmodels.ControlCommand{},
 	); err != nil {
 		t.Fatal(err)
@@ -162,6 +338,7 @@ func TestMCPNodemgtRedactsSecretsAndPayloads(t *testing.T) {
 		Listen:       "0.0.0.0",
 		Port:         443,
 		SettingsJSON: `{"reality_private_key":"super-secret-priv","ss_password":"super-secret-ss","accounts":[{"user":"alice","pass":"super-secret-pass"}]}`,
+		StreamJSON:   `{"network":"tcp","security":"reality","realitySettings":{"privateKey":"super-secret-stream-priv"}}`,
 		Enabled:      true,
 	}
 	if err := st.UpsertInbound(&in); err != nil {
@@ -172,17 +349,40 @@ func TestMCPNodemgtRedactsSecretsAndPayloads(t *testing.T) {
 		Core:         nmmodels.CoreSingBox,
 		Name:         "hy2-out",
 		Protocol:     "hysteria2",
-		SettingsJSON: `{"address":"1.2.3.4","port":443,"password":"super-secret-out-pass"}`,
+		SettingsJSON: `{"address":"1.2.3.4","port":443,"password":"super-secret-out-pass","uuid":"super-secret-relay-uuid"}`,
 		Enabled:      true,
 	}
 	if err := st.UpsertOutbound(&out); err != nil {
 		t.Fatal(err)
 	}
+	user := nmmodels.NodeUser{Username: "alice", Status: nmmodels.UserActive}
+	if err := st.UpsertUser(&user); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&nmmodels.Credential{
+		ID:         "cred-1",
+		UserID:     user.ID,
+		Kind:       "uuid",
+		SecretHash: "hash",
+		UUID:       "super-secret-user-uuid",
+		Enabled:    true,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&nmmodels.UserExtraLink{
+		ID:     "extra-1",
+		UserID: user.ID,
+		Kind:   "node",
+		Value:  "vless://super-secret-extra-uuid@1.2.3.4:443#extra",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
 	sub := nmmodels.Subscription{
-		UserID:  "user-1",
-		Token:   "super-secret-sub-token",
-		Format:  "sing-box",
-		Enabled: true,
+		UserID:    user.ID,
+		Token:     "super-secret-sub-token",
+		ExtraURLs: "https://sub.example.com/super-secret-extra-url",
+		Format:    "sing-box",
+		Enabled:   true,
 	}
 	if err := st.UpsertSubscription(&sub); err != nil {
 		t.Fatal(err)
@@ -205,8 +405,8 @@ func TestMCPNodemgtRedactsSecretsAndPayloads(t *testing.T) {
 		t.Fatal(err)
 	}
 	inRow := inRes.(gin.H)["inbounds"].([]nmmodels.Inbound)[0]
-	if strings.Contains(inRow.SettingsJSON, "super-secret") {
-		t.Fatalf("inbound secrets leaked to MCP: %s", inRow.SettingsJSON)
+	if strings.Contains(inRow.SettingsJSON, "super-secret") || strings.Contains(inRow.StreamJSON, "super-secret") {
+		t.Fatalf("inbound secrets leaked to MCP: settings=%s stream=%s", inRow.SettingsJSON, inRow.StreamJSON)
 	}
 
 	outRes, err := callNodemgtTool(nil, allLease, "nodemgt_outbounds", map[string]any{"action": "list"})
@@ -218,13 +418,25 @@ func TestMCPNodemgtRedactsSecretsAndPayloads(t *testing.T) {
 		t.Fatalf("outbound secrets leaked to MCP: %s", outRow.SettingsJSON)
 	}
 
+	userRes, err := callNodemgtTool(nil, allLease, "nodemgt_users", map[string]any{"action": "list"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	userRow := userRes.(gin.H)["users"].([]store.UserView)[0]
+	if userRow.UUID != mcpMaskedSecret {
+		t.Fatalf("user UUID leaked to MCP: %q", userRow.UUID)
+	}
+	if len(userRow.ExtraLinks) != 1 || userRow.ExtraLinks[0].Value != mcpMaskedSecret {
+		t.Fatalf("user extra link leaked to MCP: %+v", userRow.ExtraLinks)
+	}
+
 	subRes, err := callNodemgtTool(nil, allLease, "nodemgt_subscriptions", map[string]any{"action": "list"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	subRow := subRes.(gin.H)["subscriptions"].([]nmmodels.Subscription)[0]
-	if subRow.Token != mcpMaskedSecret {
-		t.Fatalf("subscription token leaked to MCP: %q", subRow.Token)
+	if subRow.Token != mcpMaskedSecret || subRow.ExtraURLs != mcpMaskedSecret {
+		t.Fatalf("subscription secrets leaked to MCP: token=%q extra_urls=%q", subRow.Token, subRow.ExtraURLs)
 	}
 
 	statusRes, err := callNodemgtTool(nil, allLease, "nodemgt_sync", map[string]any{"action": "status"})

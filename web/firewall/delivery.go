@@ -29,10 +29,62 @@ type pendingWaiter struct {
 	ch chan v2.FirewallResultParams
 }
 
-var (
-	waitMu  sync.Mutex
-	waiters = map[string]*pendingWaiter{}
+type trackedApply struct {
+	client   string
+	revision uint64
+	at       time.Time
+}
+
+const (
+	trackedApplyTTL = 5 * time.Minute
+	trackedApplyMax = 4096
 )
+
+var (
+	waitMu        sync.Mutex
+	waiters       = map[string]*pendingWaiter{}
+	trackedApplies = map[string]trackedApply{}
+)
+
+func recordTrackedApply(requestID, clientUUID string, revision uint64) {
+	if requestID == "" || revision == 0 {
+		return
+	}
+	now := time.Now()
+	waitMu.Lock()
+	defer waitMu.Unlock()
+	if len(trackedApplies) >= trackedApplyMax {
+		for id, entry := range trackedApplies {
+			if now.Sub(entry.at) >= trackedApplyTTL {
+				delete(trackedApplies, id)
+			}
+		}
+		if len(trackedApplies) >= trackedApplyMax {
+			for id := range trackedApplies {
+				delete(trackedApplies, id)
+				if len(trackedApplies) < trackedApplyMax/2 {
+					break
+				}
+			}
+		}
+	}
+	trackedApplies[requestID] = trackedApply{client: clientUUID, revision: revision, at: now}
+}
+
+func takeTrackedApplyRevision(requestID, clientUUID string) uint64 {
+	if requestID == "" {
+		return 0
+	}
+	waitMu.Lock()
+	entry, ok := trackedApplies[requestID]
+	if ok && (entry.client == "" || entry.client == clientUUID) {
+		delete(trackedApplies, requestID)
+		waitMu.Unlock()
+		return entry.revision
+	}
+	waitMu.Unlock()
+	return 0
+}
 
 func newRequestID() string {
 	id := utils.GenerateRandomString(16)
@@ -78,9 +130,11 @@ func SaveCleanSnapshot(clientUUID string, snapshot v2.FirewallResultParams) erro
 
 func CompleteResult(uuid string, result v2.FirewallResultParams) {
 	if result.Kind == v2.FirewallKindApply {
+		trackedRev := takeTrackedApplyRevision(result.RequestID, uuid)
 		status := fwstore.DeliveryFailed
 		errText := result.Error
 		applied := uint64(0)
+		targetRev := result.Revision
 		switch result.Status {
 		case v2.FirewallStatusOK:
 			status = fwstore.DeliveryApplied
@@ -91,12 +145,15 @@ func CompleteResult(uuid string, result v2.FirewallResultParams) {
 		case v2.FirewallStatusRolledBack:
 			status = fwstore.DeliveryFailed
 		}
-		_ = fwstore.MarkDelivery(uuid, status, errText, applied)
-		if defaultDenyRejected(result) {
-			_ = fwstore.DisableDefaultDeny(uuid)
+		if targetRev == 0 && status != fwstore.DeliveryApplied {
+			targetRev = trackedRev
 		}
+		cleanSnapshot := result
+		cleanSnapshot.HostRules = DropOwnedHostNoise(cleanSnapshot.HostRules)
+		_ = fwstore.CompleteApplyResult(uuid, status, errText, targetRev, applied, defaultDenyRejected(result), cleanSnapshot)
+	} else {
+		_ = SaveCleanSnapshot(uuid, result)
 	}
-	_ = SaveCleanSnapshot(uuid, result)
 	waitMu.Lock()
 	waiter := waiters[result.RequestID]
 	waitMu.Unlock()
@@ -136,9 +193,16 @@ func DispatchApply(uuid string, intent v2.FirewallIntent, holes []v2.FirewallHol
 
 func dispatchApply(uuid string, intent v2.FirewallIntent, holes []v2.FirewallHole, wait bool) (v2.FirewallResultParams, bool) {
 	requestID := newRequestID()
+	recordTrackedApply(requestID, uuid, intent.Revision)
 	if wait {
 		startWait(requestID)
 		defer stopWait(requestID)
+	}
+	online := agent_runtime.GetConnectedClient(uuid) != nil || agent_runtime.IsAgentOnline(uuid)
+	if online {
+		_ = fwstore.MarkDelivery(uuid, fwstore.DeliverySent, "", intent.Revision, 0)
+	} else {
+		_ = fwstore.MarkDelivery(uuid, fwstore.DeliveryQueued, "", intent.Revision, 0)
 	}
 	params := v2.FirewallApplyParams{RequestID: requestID, Intent: intent, ListenHoles: holes}
 	queued := false
@@ -148,19 +212,37 @@ func dispatchApply(uuid string, intent v2.FirewallIntent, holes []v2.FirewallHol
 		queued = agent_runtime.DispatchV2Event(uuid, v2.MethodAgentFirewallApply, params)
 	})
 	if !queued {
-		_ = fwstore.MarkDelivery(uuid, fwstore.DeliveryFailed, "远程事件队列已满，请稍后重试", 0)
+		takeTrackedApplyRevision(requestID, uuid)
+		_ = fwstore.MarkDelivery(uuid, fwstore.DeliveryFailed, "远程事件队列已满，请稍后重试", intent.Revision, 0)
 		return v2.FirewallResultParams{}, false
 	}
-	if agent_runtime.GetConnectedClient(uuid) == nil && !agent_runtime.IsAgentOnline(uuid) {
-		_ = fwstore.MarkDelivery(uuid, fwstore.DeliveryQueued, "", 0)
+	if !online {
 		return v2.FirewallResultParams{}, false
 	}
-	_ = fwstore.MarkDelivery(uuid, fwstore.DeliverySent, "", 0)
 	if !wait {
 		return v2.FirewallResultParams{}, false
 	}
 	result, got := waitFor(requestID, applyWait)
 	return result, got
+}
+
+func intentHasActiveState(intent v2.FirewallIntent) bool {
+	return !(intent.Revision == 0 && !intent.BlockPing4 && !intent.BlockPing6 && !intent.DefaultDeny4 && !intent.DefaultDeny6 && strings.TrimSpace(intent.SshPort) == "" && len(intent.Rules) == 0)
+}
+
+func NodeHasActiveIntent(uuid string) (bool, error) {
+	uuid = strings.TrimSpace(uuid)
+	if uuid == "" {
+		return false, nil
+	}
+	row, err := fwstore.Get(uuid)
+	if err != nil {
+		return false, err
+	}
+	if row == nil {
+		return false, nil
+	}
+	return intentHasActiveState(fwstore.IntentFromRow(row)), nil
 }
 
 func ClearNode(uuid string) {
@@ -173,7 +255,7 @@ func ClearNode(uuid string) {
 		return
 	}
 	intent := fwstore.IntentFromRow(row)
-	if intent.Revision == 0 && !intent.BlockPing4 && !intent.BlockPing6 && !intent.DefaultDeny4 && !intent.DefaultDeny6 && strings.TrimSpace(intent.SshPort) == "" && len(intent.Rules) == 0 {
+	if !intentHasActiveState(intent) {
 		return
 	}
 	if agent_runtime.GetConnectedClient(uuid) == nil && !agent_runtime.IsAgentOnline(uuid) {
@@ -277,10 +359,17 @@ func pushRow(row models.ClientFirewallIntent, force bool) {
 		policyChanged = true
 		intent = fwstore.IntentFromRow(&row)
 	}
-	if !force && !policyChanged && row.AppliedRevision >= row.Revision {
+	pendingRetry := row.DeliveryStatus == fwstore.DeliveryPending ||
+		row.DeliveryStatus == fwstore.DeliveryQueued ||
+		row.DeliveryStatus == fwstore.DeliverySent ||
+		row.DeliveryStatus == fwstore.DeliveryFailed
+	if !force && !policyChanged && (row.DeliveryStatus == fwstore.DeliveryUnsupported || (row.AppliedRevision >= row.Revision && !pendingRetry)) {
 		return
 	}
 	if !force && applyInFlight(row) {
+		return
+	}
+	if !force && failedRetryBackoff(row) {
 		return
 	}
 	client, err := clients.GetClientByUUID(row.Client)
@@ -301,6 +390,13 @@ func applyInFlight(row models.ClientFirewallIntent) bool {
 		return false
 	}
 	return time.Since(*row.DeliveryUpdatedAt) < applyWait+applyRetrySkew
+}
+
+func failedRetryBackoff(row models.ClientFirewallIntent) bool {
+	if row.DeliveryStatus != fwstore.DeliveryFailed || row.DeliveryUpdatedAt == nil {
+		return false
+	}
+	return time.Since(*row.DeliveryUpdatedAt) < applyWait
 }
 
 func defaultDenyEnabling(prev, intent v2.FirewallIntent) bool {

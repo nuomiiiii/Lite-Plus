@@ -331,7 +331,20 @@ func InboundComment(name, protocol, proto, stack string, port int) string {
 	if proto == "" {
 		proto = ProtocolForInbound(protocol, "")
 	}
-	return fmt.Sprintf("入站 %s · %s · %d/%s · %s", name, strings.TrimSpace(protocol), port, proto, stack)
+	const prefix = "入站 "
+	suffix := fmt.Sprintf(" · %s · %d/%s · %s", strings.TrimSpace(protocol), port, proto, stack)
+	maxName := MaxComment - len([]rune(prefix)) - len([]rune(suffix))
+	if maxName < 1 {
+		maxName = 1
+	}
+	if runes := []rune(name); len(runes) > maxName {
+		name = string(runes[:maxName])
+	}
+	comment := prefix + name + suffix
+	if runes := []rune(comment); len(runes) > MaxComment {
+		comment = string(runes[:MaxComment])
+	}
+	return comment
 }
 
 func newRuleID() string {

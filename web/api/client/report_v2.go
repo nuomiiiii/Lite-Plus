@@ -3,7 +3,9 @@ package client
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -28,17 +30,36 @@ import (
 	"github.com/nuomiiiii/lite/web/protection"
 )
 
+const maxAgentRPCBodyBytes int64 = 4 << 20
+
+var errAgentRPCBodyTooLarge = errors.New("agent rpc payload exceeds size limit")
+
 func readMaybeCompressedBody(r *http.Request) ([]byte, error) {
 	defer r.Body.Close()
+	limitedWire := io.LimitReader(r.Body, maxAgentRPCBodyBytes+1)
 	if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
-		zr, err := gzip.NewReader(r.Body)
+		zr, err := gzip.NewReader(limitedWire)
 		if err != nil {
 			return nil, err
 		}
 		defer zr.Close()
-		return io.ReadAll(zr)
+		body, err := io.ReadAll(io.LimitReader(zr, maxAgentRPCBodyBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(body)) > maxAgentRPCBodyBytes {
+			return nil, errAgentRPCBodyTooLarge
+		}
+		return body, nil
 	}
-	return io.ReadAll(r.Body)
+	body, err := io.ReadAll(limitedWire)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > maxAgentRPCBodyBytes {
+		return nil, errAgentRPCBodyTooLarge
+	}
+	return body, nil
 }
 
 func bindV2Params[T any](raw any, target *T) error {
@@ -74,10 +95,14 @@ func bindV2Params[T any](raw any, target *T) error {
 }
 
 func handleV2RPC(uuid string, req v2.Request, allowWait bool) v2.Response {
-	return handleV2RPCWithPresence(uuid, req, allowWait, true)
+	return handleV2RPCWithContext(context.Background(), uuid, req, allowWait, true)
 }
 
 func handleV2RPCWithPresence(uuid string, req v2.Request, allowWait, markPresence bool) v2.Response {
+	return handleV2RPCWithContext(context.Background(), uuid, req, allowWait, markPresence)
+}
+
+func handleV2RPCWithContext(ctx context.Context, uuid string, req v2.Request, allowWait, markPresence bool) v2.Response {
 	if req.JSONRPC != v2.Version {
 		return v2.Error(req.ID, -32600, "invalid jsonrpc version", nil)
 	}
@@ -186,7 +211,7 @@ func handleV2RPCWithPresence(uuid string, req v2.Request, allowWait, markPresenc
 				notAfter = &parsed
 			}
 		}
-		st := store.New(dbcore.GetDBInstance())
+		st := store.NewWithReadDBResolver(dbcore.GetDBInstance(), dbcore.GetReadDBInstance)
 		if err := control.HandleResult(st, control.Result{
 			NodeUUID:    uuid,
 			OperationID: params.OperationID,
@@ -211,7 +236,7 @@ func handleV2RPCWithPresence(uuid string, req v2.Request, allowWait, markPresenc
 		if err := bindV2Params(req.Params, &params); err != nil {
 			return v2.Error(req.ID, -32602, "invalid nodemgt usage", err.Error())
 		}
-		if err := ops.New(store.New(dbcore.GetDBInstance())).RecordUsageFromNode(uuid, params.UserID, params.Bytes, params.BatchID); err != nil {
+		if err := ops.New(store.NewWithReadDBResolver(dbcore.GetDBInstance(), dbcore.GetReadDBInstance)).RecordUsageFromNode(uuid, params.UserID, params.Bytes, params.BatchID); err != nil {
 			return v2.Error(req.ID, -32000, "failed to record nodemgt usage", err.Error())
 		}
 		return v2.Success(req.ID, gin.H{"status": "success"})
@@ -222,7 +247,7 @@ func handleV2RPCWithPresence(uuid string, req v2.Request, allowWait, markPresenc
 		if err := bindV2Params(req.Params, &params); err != nil {
 			return v2.Error(req.ID, -32602, "invalid nodemgt presence", err.Error())
 		}
-		if err := ops.New(store.New(dbcore.GetDBInstance())).RecordPresenceFromNode(uuid, params.Users); err != nil {
+		if err := ops.New(store.NewWithReadDBResolver(dbcore.GetDBInstance(), dbcore.GetReadDBInstance)).RecordPresenceFromNode(uuid, params.Users); err != nil {
 			return v2.Error(req.ID, -32000, "failed to record nodemgt presence", err.Error())
 		}
 		return v2.Success(req.ID, gin.H{"status": "success"})
@@ -258,7 +283,9 @@ func handleV2RPCWithPresence(uuid string, req v2.Request, allowWait, markPresenc
 		}
 		protection.PushPending(uuid)
 		go func() {
-			_ = control.PushPending(store.New(dbcore.GetDBInstance()), uuid)
+			st := store.NewWithReadDBResolver(dbcore.GetDBInstance(), dbcore.GetReadDBInstance)
+			_ = control.ReconcileMissingDeliveriesThrottled(st, uuid)
+			_ = control.PushPending(st, uuid)
 			firewall.PushPending(uuid)
 		}()
 		timeout := 0 * time.Second
@@ -266,7 +293,7 @@ func handleV2RPCWithPresence(uuid string, req v2.Request, allowWait, markPresenc
 			timeout = 25 * time.Second
 		}
 		return v2.Success(req.ID, gin.H{
-			"events": agent_runtime.WaitV2Events(uuid, params.AckEventIDs, timeout),
+			"events": agent_runtime.WaitV2EventsContext(ctx, uuid, params.AckEventIDs, timeout),
 		})
 	default:
 		return v2.Error(req.ID, -32601, "method not found", req.Method)
@@ -274,9 +301,15 @@ func handleV2RPCWithPresence(uuid string, req v2.Request, allowWait, markPresenc
 }
 
 func UploadV2RPC(c *gin.Context) {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxAgentRPCBodyBytes)
 	bytesBody, err := readMaybeCompressedBody(c.Request)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, v2.Error(nil, -32700, "invalid compressed body", err.Error()))
+		status := http.StatusBadRequest
+		var maxBytesErr *http.MaxBytesError
+		if errors.Is(err, errAgentRPCBodyTooLarge) || errors.As(err, &maxBytesErr) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		c.JSON(status, v2.Error(nil, -32700, "invalid compressed body", err.Error()))
 		return
 	}
 	var req v2.Request
@@ -289,7 +322,7 @@ func UploadV2RPC(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, v2.Error(req.ID, -32001, "invalid token", nil))
 		return
 	}
-	resp := handleV2RPCWithPresence(uuid, req, true, true)
+	resp := handleV2RPCWithContext(c.Request.Context(), uuid, req, true, true)
 	status := http.StatusOK
 	if resp.Error != nil {
 		status = http.StatusBadRequest
@@ -307,6 +340,7 @@ func WebSocketV2RPC(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "Failed to upgrade to WebSocket." + err.Error()})
 		return
 	}
+	unsafeConn.SetReadLimit(maxAgentRPCBodyBytes)
 	conn := connection.NewSafeConn(unsafeConn)
 	defer conn.Close()
 	attachAgentWebSocketKeepalive(conn)
@@ -315,6 +349,10 @@ func WebSocketV2RPC(c *gin.Context) {
 	if !ok {
 		conn.WriteJSON(v2.Error(nil, -32001, "invalid token", nil))
 		return
+	}
+	handshakeToken := ""
+	if auth := strings.TrimSpace(c.GetHeader("Authorization")); strings.HasPrefix(auth, "Bearer ") {
+		handshakeToken = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
 	}
 	if oldConn := agent_runtime.GetConnectedClient(uuid); oldConn != nil {
 		go oldConn.Close()
@@ -338,10 +376,15 @@ func WebSocketV2RPC(c *gin.Context) {
 	if !pushQueuedV2Events(conn, uuid) {
 		return
 	}
+	go func() {
+		st := store.NewWithReadDBResolver(dbcore.GetDBInstance(), dbcore.GetReadDBInstance)
+		_ = control.ReconcileMissingDeliveriesThrottled(st, uuid)
+		_ = control.PushPending(st, uuid)
+	}()
 
 	for {
 		refreshAgentWebSocketReadDeadline(conn)
-		_, message, err := conn.ReadMessage()
+		_, message, err := conn.ReadMessageLimited(maxAgentRPCBodyBytes)
 		if err != nil {
 			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
 				logger.Errorf("client-api", "Client %s v2 connection error: %v", uuid, err)
@@ -349,6 +392,12 @@ func WebSocketV2RPC(c *gin.Context) {
 			return
 		}
 		message = bytes.TrimSpace(message)
+		if handshakeToken != "" {
+			if currentUUID, err := clients.GetClientUUIDByToken(handshakeToken); err != nil || currentUUID != uuid {
+				_ = conn.WriteJSON(v2.Error(nil, -32001, "agent token revoked", nil))
+				return
+			}
+		}
 		var req v2.Request
 		if err := v2.DecodeRequest(message, &req); err != nil {
 			conn.WriteJSON(v2.Error(nil, -32700, "parse error", err.Error()))

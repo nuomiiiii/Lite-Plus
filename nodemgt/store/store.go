@@ -36,10 +36,28 @@ var (
 )
 
 type Store struct {
-	db *gorm.DB
+	db       *gorm.DB
+	rdb      *gorm.DB
+	readDBFn func() *gorm.DB
 }
 
 func New(db *gorm.DB) *Store { return &Store{db: db} }
+
+// NewWithReadDB constructs a Store that routes verified pure-read queries to
+// readDB while keeping all writes and transactions on writeDB. Transactions
+// opened via s.db.Transaction(...) wrap tx with New(tx) (rdb == nil), so reads
+// inside a write transaction stay on tx and observe uncommitted writes.
+func NewWithReadDB(writeDB, readDB *gorm.DB) *Store {
+	return &Store{db: writeDB, rdb: readDB}
+}
+
+// NewWithReadDBResolver constructs a Store that resolves the active read-only
+// pool on every read so long-running operations (ACME, probes, remote
+// subscription fetches) never hold a stale closed handle across
+// dbcore.ReclaimSpace() read-pool cycles.
+func NewWithReadDBResolver(writeDB *gorm.DB, resolver func() *gorm.DB) *Store {
+	return &Store{db: writeDB, readDBFn: resolver}
+}
 
 func (s *Store) saveAll(value any) error {
 	return s.db.Transaction(func(tx *gorm.DB) error {
@@ -82,6 +100,23 @@ func (s *Store) keepCreatedAt(model any, id string, created *time.Time) {
 
 func (s *Store) DB() *gorm.DB { return s.db }
 
+func (s *Store) readDB() *gorm.DB {
+	if s == nil {
+		return nil
+	}
+	if s.readDBFn != nil {
+		if rdb := s.readDBFn(); rdb != nil {
+			return rdb
+		}
+	}
+	if s.rdb != nil {
+		return s.rdb
+	}
+	return s.db
+}
+
+func (s *Store) ReadDB() *gorm.DB { return s.readDB() }
+
 func (s *Store) Migrate() error {
 	if err := dropLegacyUserIPIndex(s.db); err != nil {
 		return err
@@ -92,7 +127,13 @@ func (s *Store) Migrate() error {
 	if err := s.db.AutoMigrate(models.All()...); err != nil {
 		return err
 	}
+	if err := ensureNodemgtIndexes(s.db); err != nil {
+		return err
+	}
 	if err := s.backfillCertAutoRenew(); err != nil {
+		return err
+	}
+	if err := s.backfillUserSortIndex(); err != nil {
 		return err
 	}
 	if err := s.pruneOrphanGrants(); err != nil {
@@ -102,6 +143,78 @@ func (s *Store) Migrate() error {
 		return err
 	}
 	return s.PurgeMissingNodes()
+}
+
+func ensureNodemgtIndexes(db *gorm.DB) error {
+	if db == nil {
+		return nil
+	}
+	stmts := []string{
+		`CREATE INDEX IF NOT EXISTS idx_nodemgt_cmd_active_dispatch
+		 ON nodemgt_control_commands(node_uuid, created_at, status, updated_at)
+		 WHERE status IN ('pending', 'sent')`,
+		`CREATE INDEX IF NOT EXISTS idx_nodemgt_cmd_applycfg_node_created
+		 ON nodemgt_control_commands(node_uuid, created_at)
+		 WHERE kind = 'applyConfig' AND status <> 'superseded'`,
+		`CREATE INDEX IF NOT EXISTS idx_nodemgt_cmd_finished_updated
+		 ON nodemgt_control_commands(updated_at, id)
+		 WHERE status IN ('applied', 'failed', 'superseded')`,
+		`CREATE INDEX IF NOT EXISTS idx_nodemgt_cmd_finished_nonempty_payload
+		 ON nodemgt_control_commands(id)
+		 WHERE status IN ('applied', 'failed', 'superseded') AND payload_json <> ''`,
+		`CREATE INDEX IF NOT EXISTS idx_nodemgt_quota_ledger_reason_created
+		 ON nodemgt_quota_ledger(reason, created_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_nodemgt_quota_ledger_dedup_user_created_op
+		 ON nodemgt_quota_ledger(reason, user_id, created_at, op_id)
+		 WHERE reason = 'usage_dedup'`,
+		`CREATE INDEX IF NOT EXISTS idx_nodemgt_node_users_monthly_reset
+		 ON nodemgt_node_users(id, traffic_reset_day, traffic_reset_cycle)
+		 WHERE traffic_reset_day >= 1 AND traffic_reset_day <= 31`,
+		`CREATE INDEX IF NOT EXISTS idx_nodemgt_user_ips_user_seen
+		 ON nodemgt_user_ips(user_id, seen_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_nodemgt_grants_inbound_user
+		 ON nodemgt_grants(inbound_id, user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_nodemgt_grants_user_created_inbound
+		 ON nodemgt_grants(user_id, created_at, inbound_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_nodemgt_assignments_user_created
+		 ON nodemgt_assignments(user_id, created_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_nodemgt_inbounds_node_sort
+		 ON nodemgt_inbounds(node_uuid, sort_index, created_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_nodemgt_certs_node_created
+		 ON nodemgt_certs(node_uuid, created_at)`,
+	}
+	for _, stmt := range stmts {
+		if err := db.Exec(stmt).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) backfillUserSortIndex() error {
+	var users []models.NodeUser
+	if err := s.db.Where("sort_index <= 0").Order("created_at ASC, id ASC").Find(&users).Error; err != nil {
+		return err
+	}
+	nonRelay := make([]models.NodeUser, 0, len(users))
+	for _, u := range users {
+		if !models.IsRelayUser(u.Kind, u.Username) {
+			nonRelay = append(nonRelay, u)
+		}
+	}
+	if len(nonRelay) == 0 {
+		return nil
+	}
+	return s.db.Transaction(func(tx *gorm.DB) error {
+		next := New(tx).NextUserSortIndex()
+		for _, u := range nonRelay {
+			if err := tx.Model(&models.NodeUser{}).Where("id = ?", u.ID).UpdateColumn("sort_index", next).Error; err != nil {
+				return err
+			}
+			next++
+		}
+		return nil
+	})
 }
 
 func (s *Store) pruneOrphanGrants() error {
@@ -429,7 +542,7 @@ func now() time.Time { return time.Now().UTC() }
 
 func (s *Store) ListInbounds(nodeUUID string) ([]models.Inbound, error) {
 	var rows []models.Inbound
-	q := s.db.Order("sort_index ASC, created_at ASC")
+	q := s.readDB().Order("sort_index ASC, created_at ASC")
 	if nodeUUID != "" {
 		q = q.Where("node_uuid = ?", nodeUUID)
 	}
@@ -442,9 +555,27 @@ func (s *Store) ListInbounds(nodeUUID string) ([]models.Inbound, error) {
 	return rows, nil
 }
 
+func (s *Store) ListInboundsByIDs(ids []string) ([]models.Inbound, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var rows []models.Inbound
+	for _, chunk := range chunkStrings(ids, sqliteChunkSize) {
+		var part []models.Inbound
+		if err := s.readDB().Where("id IN ?", chunk).Order("sort_index ASC, created_at ASC").Find(&part).Error; err != nil {
+			return nil, err
+		}
+		rows = append(rows, part...)
+	}
+	for i := range rows {
+		rows[i] = OpenInboundSecrets(rows[i])
+	}
+	return rows, nil
+}
+
 func (s *Store) NextInboundSortIndex(nodeUUID string) int {
 	var max *int
-	q := s.db.Model(&models.Inbound{})
+	q := s.readDB().Model(&models.Inbound{})
 	if nodeUUID != "" {
 		q = q.Where("node_uuid = ?", nodeUUID)
 	}
@@ -465,10 +596,7 @@ func (s *Store) ReorderInbounds(nodeUUID string, ids []string) error {
 			if nodeUUID != "" {
 				q = q.Where("node_uuid = ?", nodeUUID)
 			}
-			if err := q.Updates(map[string]any{
-				"sort_index": i + 1,
-				"updated_at": now(),
-			}).Error; err != nil {
+			if err := q.UpdateColumn("sort_index", i+1).Error; err != nil {
 				return err
 			}
 		}
@@ -478,7 +606,7 @@ func (s *Store) ReorderInbounds(nodeUUID string, ids []string) error {
 
 func (s *Store) GetInbound(id string) (*models.Inbound, error) {
 	var row models.Inbound
-	err := s.db.First(&row, "id = ?", id).Error
+	err := s.readDB().First(&row, "id = ?", id).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound
@@ -561,7 +689,7 @@ func (s *Store) DeleteInbound(id string) error {
 
 func (s *Store) ListOutbounds(nodeUUID string) ([]models.Outbound, error) {
 	var rows []models.Outbound
-	q := s.db.Order("created_at ASC")
+	q := s.readDB().Order("created_at ASC")
 	if nodeUUID != "" {
 		q = q.Where("node_uuid = ?", nodeUUID)
 	}
@@ -649,7 +777,7 @@ func (s *Store) UpsertOutbound(row *models.Outbound) error {
 
 func (s *Store) GetOutbound(id string) (*models.Outbound, error) {
 	var row models.Outbound
-	err := s.db.First(&row, "id = ?", id).Error
+	err := s.readDB().First(&row, "id = ?", id).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound
@@ -725,6 +853,10 @@ func (s *Store) DeleteOutbound(id string) error {
 	}
 	return s.db.Transaction(func(tx *gorm.DB) error {
 		st := New(tx)
+		existing, err := st.GetOutbound(id)
+		if err != nil {
+			return err
+		}
 		res := tx.Delete(&models.Outbound{}, "id = ?", id)
 		if res.Error != nil {
 			return res.Error
@@ -732,13 +864,13 @@ func (s *Store) DeleteOutbound(id string) error {
 		if res.RowsAffected == 0 {
 			return ErrNotFound
 		}
-		return st.deleteRoutesUsingOutbound(id)
+		return st.deleteRoutesUsingOutbound(existing.NodeUUID, id)
 	})
 }
 
 func (s *Store) ListRoutes(nodeUUID string) ([]models.Route, error) {
 	var rows []models.Route
-	q := s.db.Order("priority ASC, created_at ASC")
+	q := s.readDB().Order("priority ASC, created_at ASC")
 	if nodeUUID != "" {
 		q = q.Where("node_uuid = ?", nodeUUID)
 	}
@@ -767,7 +899,7 @@ func (s *Store) UpsertRoute(row *models.Route) error {
 
 func (s *Store) GetRoute(id string) (*models.Route, error) {
 	var row models.Route
-	err := s.db.First(&row, "id = ?", id).Error
+	err := s.readDB().First(&row, "id = ?", id).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound
@@ -795,22 +927,75 @@ func (s *Store) DeleteRoute(id string) error {
 		if res.RowsAffected == 0 {
 			return ErrNotFound
 		}
-		return st.dropRouteGroup(groupID)
+		return st.dropRouteGroup(row.NodeUUID, groupID)
 	})
 }
 
 func (s *Store) ListUsers(nodeUUID string) ([]models.NodeUser, error) {
 	var rows []models.NodeUser
-	q := s.db.Order("created_at ASC")
+	q := s.readDB().Order("CASE WHEN sort_index > 0 THEN 0 ELSE 1 END ASC, sort_index ASC, created_at ASC, id ASC")
 	if nodeUUID != "" {
 		q = q.Where("node_uuid = ?", nodeUUID)
 	}
 	return rows, q.Find(&rows).Error
 }
 
+func (s *Store) NextUserSortIndex() int {
+	var max *int
+	if err := s.readDB().Model(&models.NodeUser{}).Select("MAX(sort_index)").Scan(&max).Error; err != nil || max == nil || *max < 0 {
+		return 1
+	}
+	return *max + 1
+}
+
+func (s *Store) ReorderUsers(ids []string) error {
+	return s.db.Transaction(func(tx *gorm.DB) error {
+		all, err := New(tx).ListUsers("")
+		if err != nil {
+			return err
+		}
+		validOrder := make([]string, 0, len(all))
+		validSet := make(map[string]struct{}, len(all))
+		for _, u := range all {
+			if models.IsRelayUser(u.Kind, u.Username) {
+				continue
+			}
+			validOrder = append(validOrder, u.ID)
+			validSet[u.ID] = struct{}{}
+		}
+		finalOrder := make([]string, 0, len(validOrder))
+		seen := make(map[string]struct{}, len(validOrder))
+		for _, id := range ids {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			if _, ok := validSet[id]; !ok {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			finalOrder = append(finalOrder, id)
+		}
+		for _, id := range validOrder {
+			if _, ok := seen[id]; !ok {
+				finalOrder = append(finalOrder, id)
+			}
+		}
+		for idx, id := range finalOrder {
+			if err := tx.Model(&models.NodeUser{}).Where("id = ?", id).UpdateColumn("sort_index", idx+1).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 func (s *Store) GetUser(id string) (*models.NodeUser, error) {
 	var row models.NodeUser
-	if err := s.db.First(&row, "id = ?", id).Error; err != nil {
+	if err := s.readDB().First(&row, "id = ?", id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound
 		}
@@ -832,7 +1017,26 @@ func (s *Store) UpsertUser(row *models.NodeUser) error {
 	if row.DeviceLimit < 0 {
 		row.DeviceLimit = 0
 	}
-	s.keepCreatedAt(&models.NodeUser{}, row.ID, &row.CreatedAt)
+	if row.SortIndex < 0 {
+		row.SortIndex = 0
+	}
+	normMult, err := models.NormalizeTrafficMultiplier(row.TrafficMultiplier)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	row.TrafficMultiplier = normMult
+	var existingUser models.NodeUser
+	exists := s.db.Select("id", "created_at", "sort_index").First(&existingUser, "id = ?", row.ID).Error == nil
+	if exists {
+		if row.CreatedAt.IsZero() {
+			row.CreatedAt = existingUser.CreatedAt
+		}
+		if row.SortIndex == 0 {
+			row.SortIndex = existingUser.SortIndex
+		}
+	} else if row.SortIndex == 0 && !models.IsRelayUser(row.Kind, row.Username) {
+		row.SortIndex = s.NextUserSortIndex()
+	}
 	row.UpdatedAt = now()
 	if row.CreatedAt.IsZero() {
 		row.CreatedAt = row.UpdatedAt
@@ -843,8 +1047,19 @@ func (s *Store) UpsertUser(row *models.NodeUser) error {
 // SaveUserProfile creates a user or updates display fields without touching
 // quota, usage, expiry, or shared-pool state that JSON omitempty would zero.
 func (s *Store) SaveUserProfile(row *models.NodeUser) error {
+	return s.SaveUserProfileWithMultiplier(row, row != nil && row.TrafficMultiplier != nil)
+}
+
+func (s *Store) SaveUserProfileWithMultiplier(row *models.NodeUser, setMultiplier bool) error {
 	if row == nil {
 		return fmt.Errorf("%w: user required", ErrInvalid)
+	}
+	if setMultiplier {
+		normMult, err := models.NormalizeTrafficMultiplier(row.TrafficMultiplier)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalid, err)
+		}
+		row.TrafficMultiplier = normMult
 	}
 	if strings.TrimSpace(row.ID) == "" {
 		return s.UpsertUser(row)
@@ -862,6 +1077,9 @@ func (s *Store) SaveUserProfile(row *models.NodeUser) error {
 		"rate_limit_bps": row.RateLimitBps,
 		"device_limit":   row.DeviceLimit,
 		"updated_at":     now(),
+	}
+	if setMultiplier {
+		updates["traffic_multiplier"] = row.TrafficMultiplier
 	}
 	if strings.TrimSpace(row.Kind) != "" {
 		updates["kind"] = row.Kind
@@ -920,7 +1138,7 @@ func (s *Store) ApplyUserTrafficReset(id string, at time.Time) (bool, error) {
 
 func (s *Store) ListMonthlyResetUsers() ([]models.NodeUser, error) {
 	var users []models.NodeUser
-	err := s.db.Where("traffic_reset_day >= 1 AND traffic_reset_day <= 31").Order("id ASC").Find(&users).Error
+	err := s.readDB().Where("traffic_reset_day >= 1 AND traffic_reset_day <= 31").Order("id ASC").Find(&users).Error
 	return users, err
 }
 
@@ -1052,6 +1270,8 @@ func (s *Store) ReplaceGrants(userID string, inboundIDs []string) error {
 			return err
 		}
 		seen := map[string]struct{}{}
+		stamp := now()
+		rows := make([]models.Grant, 0, len(inboundIDs))
 		for _, inboundID := range inboundIDs {
 			inboundID = strings.TrimSpace(inboundID)
 			if inboundID == "" {
@@ -1061,18 +1281,18 @@ func (s *Store) ReplaceGrants(userID string, inboundIDs []string) error {
 				continue
 			}
 			seen[inboundID] = struct{}{}
-			row := models.Grant{ID: newID(), UserID: userID, InboundID: inboundID, CreatedAt: now()}
-			if err := tx.Create(&row).Error; err != nil {
-				return err
-			}
+			rows = append(rows, models.Grant{ID: newID(), UserID: userID, InboundID: inboundID, CreatedAt: stamp})
 		}
-		return nil
+		if len(rows) == 0 {
+			return nil
+		}
+		return tx.CreateInBatches(&rows, 200).Error
 	})
 }
 
 func (s *Store) ListGrants(userID string) ([]models.Grant, error) {
 	var rows []models.Grant
-	q := s.db.Order("created_at ASC")
+	q := s.readDB().Order("created_at ASC")
 	if userID != "" {
 		q = q.Where("user_id = ?", userID)
 	}
@@ -1124,7 +1344,7 @@ func (s *Store) userViews(users []models.NodeUser) ([]UserView, error) {
 	var credRows []credRow
 	for _, chunk := range chunkStrings(userIDs, sqliteChunkSize) {
 		var part []credRow
-		if err := s.db.Model(&models.Credential{}).
+		if err := s.readDB().Model(&models.Credential{}).
 			Select("user_id, uuid, enabled").
 			Where("user_id IN ?", chunk).
 			Order("created_at ASC").
@@ -1143,7 +1363,7 @@ func (s *Store) userViews(users []models.NodeUser) ([]UserView, error) {
 	var grantRows []models.Grant
 	for _, chunk := range chunkStrings(userIDs, sqliteChunkSize) {
 		var part []models.Grant
-		if err := s.db.Where("user_id IN ?", chunk).Order("created_at ASC").Find(&part).Error; err != nil {
+		if err := s.readDB().Where("user_id IN ?", chunk).Order("created_at ASC").Find(&part).Error; err != nil {
 			return nil, err
 		}
 		grantRows = append(grantRows, part...)
@@ -1169,7 +1389,7 @@ func (s *Store) userViews(users []models.NodeUser) ([]UserView, error) {
 		}
 		for _, chunk := range chunkStrings(inboundIDs, sqliteChunkSize) {
 			var inRows []inNameRow
-			if err := s.db.Model(&models.Inbound{}).Select("id, name").Where("id IN ?", chunk).Find(&inRows).Error; err != nil {
+			if err := s.readDB().Model(&models.Inbound{}).Select("id, name").Where("id IN ?", chunk).Find(&inRows).Error; err != nil {
 				return nil, err
 			}
 			for _, in := range inRows {
@@ -1182,7 +1402,7 @@ func (s *Store) userViews(users []models.NodeUser) ([]UserView, error) {
 	planIDSet := map[string]struct{}{}
 	for _, chunk := range chunkStrings(userIDs, sqliteChunkSize) {
 		var asgRows []models.Assignment
-		if err := s.db.Where("user_id IN ?", chunk).Order("created_at DESC").Find(&asgRows).Error; err != nil {
+		if err := s.readDB().Where("user_id IN ?", chunk).Order("created_at DESC").Find(&asgRows).Error; err != nil {
 			return nil, err
 		}
 		for _, a := range asgRows {
@@ -1203,7 +1423,7 @@ func (s *Store) userViews(users []models.NodeUser) ([]UserView, error) {
 		}
 		for _, chunk := range chunkStrings(planIDs, sqliteChunkSize) {
 			var planRows []models.Plan
-			if err := s.db.Where("id IN ?", chunk).Find(&planRows).Error; err != nil {
+			if err := s.readDB().Where("id IN ?", chunk).Find(&planRows).Error; err != nil {
 				return nil, err
 			}
 			for _, p := range planRows {
@@ -1212,24 +1432,34 @@ func (s *Store) userViews(users []models.NodeUser) ([]UserView, error) {
 		}
 	}
 
-	ipsByUser := make(map[string][]UserIPView, len(userIDs))
-	for _, chunk := range chunkStrings(userIDs, sqliteChunkSize) {
-		var ipRows []models.UserIP
-		if err := s.db.Where("user_id IN ?", chunk).Order("seen_at DESC").Find(&ipRows).Error; err != nil {
-			return nil, err
+	at := now()
+	onlineUserIDs := make([]string, 0, len(filtered))
+	for _, user := range filtered {
+		if userOnline(user.LastSeenAt, at) {
+			onlineUserIDs = append(onlineUserIDs, user.ID)
 		}
-		for _, row := range ipRows {
-			if publicClientIP(row.IP) == "" {
-				continue
+	}
+	ipsByUser := make(map[string][]UserIPView, len(onlineUserIDs))
+	if len(onlineUserIDs) > 0 {
+		freshCutoff := at.Add(-presenceFresh)
+		for _, chunk := range chunkStrings(onlineUserIDs, sqliteChunkSize) {
+			var ipRows []models.UserIP
+			if err := s.readDB().Where("user_id IN ? AND seen_at >= ?", chunk, freshCutoff).Order("seen_at DESC").Find(&ipRows).Error; err != nil {
+				return nil, err
 			}
-			ipsByUser[row.UserID] = append(ipsByUser[row.UserID], UserIPView{IP: row.IP, SeenAt: row.SeenAt})
+			for _, row := range ipRows {
+				if publicClientIP(row.IP) == "" {
+					continue
+				}
+				ipsByUser[row.UserID] = append(ipsByUser[row.UserID], UserIPView{IP: row.IP, SeenAt: row.SeenAt})
+			}
 		}
 	}
 
 	extras := make(map[string][]models.UserExtraLink, len(userIDs))
 	for _, chunk := range chunkStrings(userIDs, sqliteChunkSize) {
 		var extraRows []models.UserExtraLink
-		if err := s.db.Where("user_id IN ?", chunk).Order("sort_index ASC, created_at ASC").Find(&extraRows).Error; err != nil {
+		if err := s.readDB().Where("user_id IN ?", chunk).Order("sort_index ASC, created_at ASC").Find(&extraRows).Error; err != nil {
 			return nil, err
 		}
 		for _, row := range extraRows {
@@ -1237,7 +1467,6 @@ func (s *Store) userViews(users []models.NodeUser) ([]UserView, error) {
 		}
 	}
 
-	at := now()
 	out := make([]UserView, 0, len(filtered))
 	for _, user := range filtered {
 		view := UserView{
@@ -1309,7 +1538,7 @@ func concurrentUserIPs(ips []UserIPView, at time.Time) []UserIPView {
 
 func (s *Store) ListUserIPs(userID string) ([]UserIPView, error) {
 	var rows []models.UserIP
-	if err := s.db.Where("user_id = ?", userID).Order("seen_at DESC").Find(&rows).Error; err != nil {
+	if err := s.readDB().Where("user_id = ?", userID).Order("seen_at DESC").Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	out := make([]UserIPView, 0, len(rows))
@@ -1576,7 +1805,7 @@ func (s *Store) RevokeCredential(id string) error {
 
 func (s *Store) ListCredentials(userID string) ([]models.Credential, error) {
 	var rows []models.Credential
-	if err := s.db.Where("user_id = ?", userID).Order("created_at ASC").Find(&rows).Error; err != nil {
+	if err := s.readDB().Where("user_id = ?", userID).Order("created_at ASC").Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	for i := range rows {
@@ -1589,7 +1818,7 @@ func (s *Store) ListCredentials(userID string) ([]models.Credential, error) {
 
 func (s *Store) GetCredential(id string) (*models.Credential, error) {
 	var row models.Credential
-	if err := s.db.First(&row, "id = ?", id).Error; err != nil {
+	if err := s.readDB().First(&row, "id = ?", id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound
 		}
@@ -1607,12 +1836,12 @@ func MatchSecret(hash, plain string) bool {
 
 func (s *Store) ListPlans() ([]models.Plan, error) {
 	var rows []models.Plan
-	return rows, s.db.Order("created_at ASC").Find(&rows).Error
+	return rows, s.readDB().Order("created_at ASC").Find(&rows).Error
 }
 
 func (s *Store) GetPlan(id string) (*models.Plan, error) {
 	var row models.Plan
-	if err := s.db.First(&row, "id = ?", id).Error; err != nil {
+	if err := s.readDB().First(&row, "id = ?", id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound
 		}
@@ -1659,7 +1888,7 @@ func (s *Store) DeletePlan(id string) error {
 
 func (s *Store) FindAssignmentByOp(opID string) (*models.Assignment, error) {
 	var row models.Assignment
-	if err := s.db.First(&row, "operation_id = ?", opID).Error; err != nil {
+	if err := s.readDB().First(&row, "operation_id = ?", opID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound
 		}
@@ -1670,7 +1899,7 @@ func (s *Store) FindAssignmentByOp(opID string) (*models.Assignment, error) {
 
 func (s *Store) ListAssignments(userID string) ([]models.Assignment, error) {
 	var rows []models.Assignment
-	q := s.db.Order("created_at DESC")
+	q := s.readDB().Order("created_at DESC")
 	if userID != "" {
 		q = q.Where("user_id = ?", userID)
 	}
@@ -1703,7 +1932,7 @@ func (s *Store) UsageBatchSeen(userID, opID string) (bool, error) {
 		return false, ErrInvalid
 	}
 	var current models.NodeUser
-	if err := s.db.Select("id", "last_usage_op").First(&current, "id = ?", userID).Error; err != nil {
+	if err := s.readDB().Select("id", "last_usage_op").First(&current, "id = ?", userID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return false, ErrNotFound
 		}
@@ -1811,7 +2040,7 @@ func (s *Store) AddLedger(userID, reason, opID string, delta int64) error {
 
 func (s *Store) ListSubscriptions() ([]models.Subscription, error) {
 	var rows []models.Subscription
-	if err := s.db.Order("created_at ASC").Find(&rows).Error; err != nil {
+	if err := s.readDB().Order("created_at ASC").Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	for i := range rows {
@@ -1822,7 +2051,7 @@ func (s *Store) ListSubscriptions() ([]models.Subscription, error) {
 
 func (s *Store) GetSubscription(id string) (*models.Subscription, error) {
 	var row models.Subscription
-	if err := s.db.First(&row, "id = ?", id).Error; err != nil {
+	if err := s.readDB().First(&row, "id = ?", id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound
 		}
@@ -1834,7 +2063,7 @@ func (s *Store) GetSubscription(id string) (*models.Subscription, error) {
 
 func (s *Store) GetSubscriptionByUser(userID string) (*models.Subscription, error) {
 	var row models.Subscription
-	if err := s.db.First(&row, "user_id = ?", userID).Error; err != nil {
+	if err := s.readDB().First(&row, "user_id = ?", userID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound
 		}
@@ -1892,9 +2121,9 @@ func (s *Store) GetSubscriptionByToken(token string) (*models.Subscription, erro
 	}
 	var row models.Subscription
 	hash := HashToken(token)
-	err := s.db.Where("enabled = ? AND token_hash = ?", true, hash).First(&row).Error
+	err := s.readDB().Where("enabled = ? AND token_hash = ?", true, hash).First(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		err = s.db.Where("enabled = ? AND token = ?", true, token).First(&row).Error
+		err = s.readDB().Where("enabled = ? AND token = ?", true, token).First(&row).Error
 	}
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -1908,6 +2137,7 @@ func (s *Store) GetSubscriptionByToken(token string) (*models.Subscription, erro
 	if !strings.HasPrefix(row.Token, secretcrypt.Prefix) {
 		enc, encErr := secretcrypt.Seal(token)
 		if encErr == nil {
+			// Lazy seal backfill MUST run on the write handle (s.db), never readDB().
 			_ = s.db.Model(&row).Updates(map[string]any{"token": enc, "token_hash": hash}).Error
 			row.Token = enc
 		}
@@ -1991,12 +2221,12 @@ func (s *Store) DeleteSubscription(id string) error {
 
 func (s *Store) ListRootCerts() ([]models.RootCertificate, error) {
 	var rows []models.RootCertificate
-	return rows, s.db.Order("created_at ASC").Find(&rows).Error
+	return rows, s.readDB().Order("created_at ASC").Find(&rows).Error
 }
 
 func (s *Store) GetRootCert(id string) (*models.RootCertificate, error) {
 	var row models.RootCertificate
-	err := s.db.First(&row, "id = ?", id).Error
+	err := s.readDB().First(&row, "id = ?", id).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound
@@ -2008,7 +2238,7 @@ func (s *Store) GetRootCert(id string) (*models.RootCertificate, error) {
 
 func (s *Store) GetRootCertByDomain(domain string) (*models.RootCertificate, error) {
 	var row models.RootCertificate
-	err := s.db.First(&row, "domain = ?", strings.ToLower(strings.TrimSpace(domain))).Error
+	err := s.readDB().First(&row, "domain = ?", strings.ToLower(strings.TrimSpace(domain))).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound
@@ -2053,21 +2283,60 @@ func (s *Store) DeleteRootCert(id string) error {
 
 func (s *Store) ListCertsByRoot(rootID string) ([]models.Certificate, error) {
 	var rows []models.Certificate
-	return rows, s.db.Where("root_cert_id = ?", rootID).Order("created_at ASC").Find(&rows).Error
+	return rows, s.readDB().Where("root_cert_id = ?", rootID).Order("created_at ASC").Find(&rows).Error
 }
 
 func (s *Store) ListCerts(nodeUUID string) ([]models.Certificate, error) {
 	var rows []models.Certificate
-	q := s.db.Order("created_at ASC")
+	q := s.readDB().Order("created_at ASC")
 	if nodeUUID != "" {
 		q = q.Where("node_uuid = ?", nodeUUID)
 	}
 	return rows, q.Find(&rows).Error
 }
 
+// ListCertsForNodesSummary fetches only the domain/status metadata needed by
+// subscription assembly for the requested nodes or cert IDs, skipping large
+// chain_pem columns.
+func (s *Store) ListCertsForNodesSummary(nodeUUIDs, certIDs []string) ([]models.Certificate, error) {
+	if len(nodeUUIDs) == 0 && len(certIDs) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{})
+	out := make([]models.Certificate, 0)
+	cols := []string{"id", "node_uuid", "domain", "share_domain", "status", "not_after", "created_at"}
+	for _, chunk := range chunkStrings(nodeUUIDs, sqliteChunkSize) {
+		var part []models.Certificate
+		if err := s.readDB().Model(&models.Certificate{}).Select(cols).Where("node_uuid IN ?", chunk).Order("created_at ASC").Find(&part).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range part {
+			if _, ok := seen[row.ID]; ok {
+				continue
+			}
+			seen[row.ID] = struct{}{}
+			out = append(out, row)
+		}
+	}
+	for _, chunk := range chunkStrings(certIDs, sqliteChunkSize) {
+		var part []models.Certificate
+		if err := s.readDB().Model(&models.Certificate{}).Select(cols).Where("id IN ?", chunk).Order("created_at ASC").Find(&part).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range part {
+			if _, ok := seen[row.ID]; ok {
+				continue
+			}
+			seen[row.ID] = struct{}{}
+			out = append(out, row)
+		}
+	}
+	return out, nil
+}
+
 func (s *Store) GetCert(id string) (*models.Certificate, error) {
 	var row models.Certificate
-	err := s.db.First(&row, "id = ?", id).Error
+	err := s.readDB().First(&row, "id = ?", id).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound
@@ -2079,7 +2348,7 @@ func (s *Store) GetCert(id string) (*models.Certificate, error) {
 
 func (s *Store) inboundUsesCert(id string) (bool, error) {
 	var rows []models.Inbound
-	if err := s.db.Select("settings_json").Find(&rows).Error; err != nil {
+	if err := s.readDB().Select("settings_json").Find(&rows).Error; err != nil {
 		return false, err
 	}
 	for _, row := range rows {
@@ -2176,7 +2445,8 @@ func (s *Store) EnqueueCommand(cmd *models.ControlCommand) error {
 
 func (s *Store) PendingCommands(nodeUUID string) ([]models.ControlCommand, error) {
 	var rows []models.ControlCommand
-	q := s.db.Where("status = ?", models.CmdPending).Order("created_at ASC")
+	// Literal status predicate matches partial index idx_nodemgt_cmd_active_dispatch.
+	q := s.readDB().Where("status IN ('pending', 'sent') AND status = 'pending'").Order("created_at ASC")
 	if nodeUUID != "" {
 		q = q.Where("node_uuid = ?", nodeUUID)
 	}
@@ -2186,7 +2456,8 @@ func (s *Store) PendingCommands(nodeUUID string) ([]models.ControlCommand, error
 func (s *Store) DueCommands(nodeUUID string, staleSent time.Duration) ([]models.ControlCommand, error) {
 	var rows []models.ControlCommand
 	cutoff := now().Add(-staleSent)
-	q := s.db.Where("(status = ? OR (status = ? AND updated_at <= ?)) AND status <> ?", models.CmdPending, models.CmdSent, cutoff, models.CmdSuperseded).
+	// Literal status predicate matches partial index idx_nodemgt_cmd_active_dispatch.
+	q := s.readDB().Where("status IN ('pending', 'sent') AND (status = 'pending' OR updated_at <= ?)", cutoff).
 		Order("created_at ASC")
 	if nodeUUID != "" {
 		q = q.Where("node_uuid = ?", nodeUUID)
@@ -2204,24 +2475,126 @@ func (s *Store) MarkCommandSent(operationID string) error {
 }
 
 func (s *Store) LatestCommands() ([]models.ControlCommand, error) {
-	return s.latestCommands("")
+	return s.latestCommands("", false)
 }
 
-// LatestConfigCommands returns the most recent full snapshot per node even
-// when a later certificate or quota command has a different status.
+// LatestConfigCommands returns the most recent non-superseded full snapshot per
+// node even when a later certificate or quota command has a different status.
 func (s *Store) LatestConfigCommands() ([]models.ControlCommand, error) {
-	return s.latestCommands("applyConfig")
+	return s.latestCommands("applyConfig", true)
 }
 
-func (s *Store) latestCommands(kind string) ([]models.ControlCommand, error) {
-	var rows []models.ControlCommand
-	subQuery := s.db.Table("nodemgt_control_commands").
-		Select("id, ROW_NUMBER() OVER (PARTITION BY node_uuid ORDER BY created_at DESC, rowid DESC) AS rn")
-	if kind != "" {
-		subQuery = subQuery.Where("kind = ?", kind)
+func (s *Store) LatestConfigCommandForNode(nodeUUID string) (*models.ControlCommand, error) {
+	nodeUUID = strings.TrimSpace(nodeUUID)
+	if nodeUUID == "" {
+		return nil, ErrNotFound
 	}
-	err := s.db.Omit("PayloadJSON").
-		Where("id IN (?)", s.db.Table("(?) AS ranked", subQuery).Select("id").Where("rn = 1")).
+	var row models.ControlCommand
+	// Literal kind/status matches partial index idx_nodemgt_cmd_applycfg_node_created.
+	if err := s.readDB().Omit("PayloadJSON").
+		Where("node_uuid = ? AND kind = 'applyConfig' AND status <> 'superseded'", nodeUUID).
+		Order("created_at DESC, rowid DESC").
+		First(&row).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &row, nil
+}
+
+// NodesMissingConfigDelivery returns nodes that have configured nodemgt
+// resources but no non-superseded applyConfig history row (for example after an
+// older cleanup sweep pruned all commands older than 7 days).
+func (s *Store) NodesMissingConfigDelivery(nodeUUID string) ([]string, error) {
+	nodeUUID = strings.TrimSpace(nodeUUID)
+	if nodeUUID != "" {
+		// Fast path for single-node pull/connect reconciliation: check whether a
+		// non-superseded applyConfig already exists first (1 indexed lookup).
+		var count int64
+		if err := s.readDB().Model(&models.ControlCommand{}).
+			Where("node_uuid = ? AND kind = 'applyConfig' AND status <> 'superseded'", nodeUUID).
+			Limit(1).Count(&count).Error; err != nil {
+			return nil, err
+		}
+		if count > 0 {
+			return nil, nil
+		}
+	}
+	haveCfg := map[string]struct{}{}
+	collect := func(table, col string) error {
+		q := s.readDB().Table(table).Where(col+" <> ?", "")
+		if nodeUUID != "" {
+			q = q.Where(col+" = ?", nodeUUID).Limit(1)
+		}
+		var ids []string
+		if err := q.Distinct(col).Pluck(col, &ids).Error; err != nil {
+			if strings.Contains(strings.ToLower(err.Error()), "no such table") {
+				return nil
+			}
+			return err
+		}
+		for _, id := range ids {
+			if id = strings.TrimSpace(id); id != "" {
+				haveCfg[id] = struct{}{}
+			}
+		}
+		return nil
+	}
+	for _, src := range []struct{ table, col string }{
+		{"nodemgt_inbounds", "node_uuid"},
+		{"nodemgt_outbounds", "node_uuid"},
+		{"nodemgt_routes", "node_uuid"},
+		{"nodemgt_forward_chains", "home_node_uuid"},
+		{"nodemgt_node_profiles", "node_uuid"},
+		{"nodemgt_certs", "node_uuid"},
+	} {
+		if err := collect(src.table, src.col); err != nil {
+			return nil, err
+		}
+		if nodeUUID != "" && len(haveCfg) > 0 {
+			return []string{nodeUUID}, nil
+		}
+	}
+	if len(haveCfg) == 0 {
+		return nil, nil
+	}
+	q := s.readDB().Model(&models.ControlCommand{}).
+		Where("kind = 'applyConfig' AND status <> 'superseded'")
+	var delivered []string
+	if err := q.Distinct("node_uuid").Pluck("node_uuid", &delivered).Error; err != nil {
+		return nil, err
+	}
+	for _, id := range delivered {
+		delete(haveCfg, strings.TrimSpace(id))
+	}
+	if len(haveCfg) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(haveCfg))
+	for id := range haveCfg {
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+func (s *Store) latestCommands(kind string, skipSuperseded bool) ([]models.ControlCommand, error) {
+	var rows []models.ControlCommand
+	rdb := s.readDB()
+	subQuery := rdb.Table("nodemgt_control_commands").
+		Select("id, ROW_NUMBER() OVER (PARTITION BY node_uuid ORDER BY created_at DESC, rowid DESC) AS rn")
+	if kind == "applyConfig" && skipSuperseded {
+		subQuery = subQuery.Where("kind = 'applyConfig' AND status <> 'superseded'")
+	} else {
+		if kind != "" {
+			subQuery = subQuery.Where("kind = ?", kind)
+		}
+		if skipSuperseded {
+			subQuery = subQuery.Where("status <> ?", models.CmdSuperseded)
+		}
+	}
+	err := rdb.Omit("PayloadJSON").
+		Where("id IN (?)", rdb.Table("(?) AS ranked", subQuery).Select("id").Where("rn = 1")).
 		Order("created_at DESC, rowid DESC").
 		Find(&rows).Error
 	if err != nil {
@@ -2236,7 +2609,7 @@ func (s *Store) LatestCommandForNode(nodeUUID string) (*models.ControlCommand, e
 		return nil, ErrNotFound
 	}
 	var row models.ControlCommand
-	if err := s.db.Omit("PayloadJSON").Where("node_uuid = ?", nodeUUID).Order("created_at DESC, rowid DESC").First(&row).Error; err != nil {
+	if err := s.readDB().Omit("PayloadJSON").Where("node_uuid = ?", nodeUUID).Order("created_at DESC, rowid DESC").First(&row).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound
 		}
@@ -2247,7 +2620,7 @@ func (s *Store) LatestCommandForNode(nodeUUID string) (*models.ControlCommand, e
 
 func (s *Store) GetCommand(operationID string) (*models.ControlCommand, error) {
 	var row models.ControlCommand
-	if err := s.db.First(&row, "operation_id = ?", operationID).Error; err != nil {
+	if err := s.readDB().First(&row, "operation_id = ?", operationID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound
 		}
@@ -2284,7 +2657,7 @@ func (s *Store) AckCommand(operationID, status, lastErr string) error {
 
 func (s *Store) GetSetting(key string) (string, error) {
 	var row models.Setting
-	if err := s.db.First(&row, "key = ?", key).Error; err != nil {
+	if err := s.readDB().First(&row, "key = ?", key).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return "", ErrNotFound
 		}

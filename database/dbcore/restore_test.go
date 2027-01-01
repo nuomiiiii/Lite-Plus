@@ -3,6 +3,7 @@ package dbcore
 import (
 	"archive/zip"
 	"database/sql"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -34,13 +35,6 @@ func writeRestoreArchive(t *testing.T, archivePath, databasePath string) {
 
 func writeNamedRestoreArchive(t *testing.T, archivePath, zipName, databasePath string) {
 	writeRestoreArchiveFiles(t, archivePath, map[string]string{zipName: databasePath})
-}
-
-func writeKomariFullRestoreArchive(t *testing.T, archivePath, databasePath, metricsPath string) {
-	writeRestoreArchiveFiles(t, archivePath, map[string]string{
-		"komari.db":  databasePath,
-		"metrics.db": metricsPath,
-	})
 }
 
 func writeRestoreArchiveFiles(t *testing.T, archivePath string, files map[string]string) {
@@ -196,9 +190,15 @@ func TestCloseRollsBackPendingRestoreWithoutDatabaseHandle(t *testing.T) {
 		t.Fatalf("publish staged restore: %v", err)
 	}
 	previousInstance, previousRestore := instance, pendingRestore
+	readPoolMu.Lock()
+	previousReadInstance, previousReadClosed := readInstance, readPoolClosed
+	readPoolMu.Unlock()
 	instance, pendingRestore = nil, restore
 	t.Cleanup(func() {
 		instance, pendingRestore = previousInstance, previousRestore
+		readPoolMu.Lock()
+		readInstance, readPoolClosed = previousReadInstance, previousReadClosed
+		readPoolMu.Unlock()
 	})
 	if err := Close(); err != nil {
 		t.Fatalf("close without database handle: %v", err)
@@ -325,7 +325,10 @@ func TestRestoreStagedBackupRejectsKomariFullBackup(t *testing.T) {
 	metricsDB := filepath.Join(root, "metrics.db")
 	writeFakeSQLite(t, mainDB, "from-komari")
 	writeFakeSQLite(t, metricsDB, "from-komari-metrics")
-	writeKomariFullRestoreArchive(t, filepath.Join(dataDir, "backup.zip"), mainDB, metricsDB)
+	writeRestoreArchiveFiles(t, filepath.Join(dataDir, "backup.zip"), map[string]string{
+		"komari.db":  mainDB,
+		"metrics.db": metricsDB,
+	})
 
 	previous := flags.DatabaseFile
 	t.Cleanup(func() { flags.DatabaseFile = previous })
@@ -384,4 +387,80 @@ func TestRestoreStagedBackupFallsBackWhenDataDirCannotBeRenamed(t *testing.T) {
 func writeFakeSQLite(t *testing.T, path, payload string) {
 	t.Helper()
 	createRestoreSQLite(t, path, payload)
+}
+
+func TestRestoreStagedBackupRollsBackCleanlyOnExternalKeyPublishFailure(t *testing.T) {
+	for _, busyMount := range []bool{false, true} {
+		name := "rename"
+		if busyMount {
+			name = "busy-mount"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			dataDir := filepath.Join(root, "data")
+			if err := os.MkdirAll(dataDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			createRestoreSQLite(t, filepath.Join(dataDir, "lite.db"), "old")
+			if err := os.WriteFile(filepath.Join(dataDir, "old-only.txt"), []byte("keep"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			newDB := filepath.Join(root, "new.db")
+			createRestoreSQLite(t, newDB, "new")
+			extraFile := filepath.Join(root, "extraneous.txt")
+			if err := os.WriteFile(extraFile, []byte("must-not-remain"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			writeRestoreArchiveFiles(t, filepath.Join(dataDir, "backup.zip"), map[string]string{
+				"lite.db":                 newDB,
+				"extraneous-restored.txt": extraFile,
+			})
+
+			origPublish := publishExternalInstanceKeyFn
+			t.Cleanup(func() { publishExternalInstanceKeyFn = origPublish })
+			publishExternalInstanceKeyFn = func(dataDir, encoded, previousPath string) error {
+				return errors.New("simulated external instance key publish failure")
+			}
+
+			if busyMount {
+				origRename := renameDirectory
+				t.Cleanup(func() { renameDirectory = origRename })
+				renameDirectory = func(oldpath, newpath string) error {
+					return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EBUSY}
+				}
+			}
+
+			if _, err := restoreStagedBackup(dataDir); err == nil {
+				t.Fatal("restoreStagedBackup succeeded despite external key publish failure")
+			}
+
+			db, err := sql.Open("sqlite3", filepath.Join(dataDir, "lite.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			var value string
+			if err := db.QueryRow(`SELECT value FROM state`).Scan(&value); err != nil {
+				t.Fatal(err)
+			}
+			if value != "old" {
+				t.Fatalf("rolled back value = %q, want old", value)
+			}
+			gotOld, err := os.ReadFile(filepath.Join(dataDir, "old-only.txt"))
+			if err != nil || string(gotOld) != "keep" {
+				t.Fatalf("old-only.txt missing or altered: %q err=%v", gotOld, err)
+			}
+			if _, err := os.Stat(filepath.Join(dataDir, "extraneous-restored.txt")); !os.IsNotExist(err) {
+				t.Fatalf("extraneous restored file leaked into rolled-back dataDir: err=%v", err)
+			}
+			leftovers, err := filepath.Glob(filepath.Join(root, ".lite-restore-*"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(leftovers) != 0 {
+				t.Fatalf("leftover restore files/dirs remained: %v", leftovers)
+			}
+		})
+	}
 }

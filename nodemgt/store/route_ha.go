@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -34,8 +35,10 @@ func (s *Store) applyRouteHA(row *models.Route) error {
 		row.ID = newID()
 	}
 	existingGroup := ""
+	existingNodeUUID := row.NodeUUID
 	if existing, err := s.GetRoute(row.ID); err == nil {
 		existingGroup = settingsString(existing.RuleJSON, "group_outbound_id")
+		existingNodeUUID = existing.NodeUUID
 		if row.CreatedAt.IsZero() {
 			row.CreatedAt = existing.CreatedAt
 		}
@@ -58,7 +61,7 @@ func (s *Store) applyRouteHA(row *models.Route) error {
 	}
 	fallback := ruleBool(rule, "fallback_direct")
 	if strategy != chainStrategyFailover {
-		if err := s.dropRouteGroup(existingGroup); err != nil {
+		if err := s.dropRouteGroup(existingNodeUUID, existingGroup); err != nil {
 			return err
 		}
 		rule["strategy"] = chainStrategyNone
@@ -204,20 +207,36 @@ func (s *Store) routeGroupCore(nodeUUID, primaryID string) string {
 	return models.CoreXray
 }
 
-func (s *Store) dropRouteGroup(id string) error {
+func (s *Store) dropRouteGroup(nodeUUID, id string) error {
 	id = strings.TrimSpace(id)
+	nodeUUID = strings.TrimSpace(nodeUUID)
 	if id == "" {
 		return nil
 	}
-	if !s.RouteManagedOutbound(id) {
+	out, err := s.GetOutbound(id)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	if nodeUUID != "" && strings.TrimSpace(out.NodeUUID) != nodeUUID {
+		return nil
+	}
+	if !settingsFlag(out.SettingsJSON, "route_managed") {
 		return nil
 	}
 	return s.db.Delete(&models.Outbound{}, "id = ?", id).Error
 }
 
-func (s *Store) deleteRoutesUsingOutbound(id string) error {
+func (s *Store) deleteRoutesUsingOutbound(nodeUUID, id string) error {
+	nodeUUID = strings.TrimSpace(nodeUUID)
 	var routes []models.Route
-	if err := s.db.Find(&routes).Error; err != nil {
+	q := s.db
+	if nodeUUID != "" {
+		q = q.Where("node_uuid = ?", nodeUUID)
+	}
+	if err := q.Find(&routes).Error; err != nil {
 		return err
 	}
 	for _, row := range routes {
@@ -229,7 +248,7 @@ func (s *Store) deleteRoutesUsingOutbound(id string) error {
 			return err
 		}
 		if groupID != "" && groupID != id {
-			if err := s.db.Delete(&models.Outbound{}, "id = ?", groupID).Error; err != nil {
+			if err := s.dropRouteGroup(row.NodeUUID, groupID); err != nil {
 				return err
 			}
 		}

@@ -51,6 +51,10 @@ func archiveUploadRouter(t *testing.T) *gin.Engine {
 		ctx.Next()
 	})
 	handler := newArchiveUploadHandler(archiveUploadStore(t))
+	// Archive staging tests exercise upload chunking/validation without a real
+	// user DB; backup 2FA gating is verified separately by TestBackupUploadInitEnforcesSensitive2FA.
+	handler.BeforeInit = nil
+	handler.OnMerged = nil
 	group := router.Group("/api/admin/upload")
 	group.POST("/init", handler.Init)
 	group.POST("/chunk", handler.Chunk)
@@ -266,6 +270,10 @@ func TestChunkedThemeUploadThroughBuiltInHTTPSRedirect(t *testing.T) {
 		ctx.Next()
 	})
 	handler := newArchiveUploadHandler(archiveUploadStore(t))
+	// Archive staging tests exercise upload chunking/validation without a real
+	// user DB; backup 2FA gating is verified separately by TestBackupUploadInitEnforcesSensitive2FA.
+	handler.BeforeInit = nil
+	handler.OnMerged = nil
 	group := router.Group("/api/admin/upload")
 	group.POST("/init", handler.Init)
 	group.POST("/chunk", handler.Chunk)

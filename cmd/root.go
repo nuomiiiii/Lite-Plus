@@ -3,21 +3,11 @@ package cmd
 import (
 	"fmt"
 	"os"
-	"strings"
 
 	"github.com/nuomiiiii/lite/cmd/flags"
 
 	"github.com/spf13/cobra"
 )
-
-func GetEnvFirst(defaultValue string, keys ...string) string {
-	for _, key := range keys {
-		if value := strings.TrimSpace(os.Getenv(key)); value != "" {
-			return value
-		}
-	}
-	return defaultValue
-}
 
 var RootCmd = &cobra.Command{
 	Use:   "Lite-Plus",

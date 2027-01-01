@@ -66,7 +66,7 @@ type ProtectionBan struct {
 	PolicyID        string     `json:"policy_id" gorm:"type:varchar(36);not null;default:''"`
 	ReasonType      string     `json:"reason_type" gorm:"type:varchar(32);not null"`
 	CreatedAt       time.Time  `json:"created_at"`
-	ExpiresAt       time.Time  `json:"expires_at;index"`
+	ExpiresAt       time.Time  `json:"expires_at" gorm:"index"`
 	GroupID         string     `json:"group_id" gorm:"type:varchar(36);not null;default:'';index"`
 	Status          string     `json:"status" gorm:"type:varchar(16);not null;default:'active';index"`
 	RevokedRevision uint64     `json:"revoked_revision" gorm:"not null;default:0"`

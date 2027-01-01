@@ -11,7 +11,7 @@ import (
 
 func (s *Store) extraLinksByUser() (map[string][]models.UserExtraLink, error) {
 	var rows []models.UserExtraLink
-	if err := s.db.Order("sort_index ASC, created_at ASC").Find(&rows).Error; err != nil {
+	if err := s.readDB().Order("sort_index ASC, created_at ASC").Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	out := map[string][]models.UserExtraLink{}
@@ -27,7 +27,7 @@ func (s *Store) ListUserExtraLinks(userID string) ([]models.UserExtraLink, error
 		return nil, fmt.Errorf("%w: user_id", ErrInvalid)
 	}
 	var rows []models.UserExtraLink
-	err := s.db.Where("user_id = ?", userID).Order("sort_index ASC, created_at ASC").Find(&rows).Error
+	err := s.readDB().Where("user_id = ?", userID).Order("sort_index ASC, created_at ASC").Find(&rows).Error
 	if err != nil {
 		return nil, err
 	}
@@ -89,12 +89,14 @@ func (s *Store) ReplaceUserExtraLinks(userID string, rows []models.UserExtraLink
 		if err := tx.Where("user_id = ?", userID).Delete(&models.UserExtraLink{}).Error; err != nil {
 			return err
 		}
-		for i := range clean {
-			if err := tx.Model(&models.UserExtraLink{}).Create(extraLinkAttrs(clean[i])).Error; err != nil {
-				return err
-			}
+		if len(clean) == 0 {
+			return nil
 		}
-		return nil
+		batch := make([]map[string]any, 0, len(clean))
+		for i := range clean {
+			batch = append(batch, extraLinkAttrs(clean[i]))
+		}
+		return tx.Model(&models.UserExtraLink{}).CreateInBatches(batch, 200).Error
 	})
 }
 

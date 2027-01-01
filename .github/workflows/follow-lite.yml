@@ -1,8 +1,6 @@
 name: Follow Lite
 
 on:
-  schedule:
-    - cron: "23 * * * *"
   workflow_dispatch:
     inputs:
       lite_tag:

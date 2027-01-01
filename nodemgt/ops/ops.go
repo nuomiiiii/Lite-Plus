@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"math/bits"
 	"strings"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/nuomiiiii/lite/nodemgt/control"
 	"github.com/nuomiiiii/lite/nodemgt/models"
 	"github.com/nuomiiiii/lite/nodemgt/store"
+	"github.com/nuomiiiii/lite/pkg/trafficreset"
 	"gorm.io/gorm"
 )
 
@@ -346,9 +349,27 @@ func (s *Service) RecordUsage(userID string, bytes int64) error {
 	return s.RecordUsageFromNode("", userID, bytes, "")
 }
 
+const maxUsageBatchBytes int64 = 1 << 50 // 1 PiB per single usage batch sanity cap
+
+func usageDecile(used, quota int64) int64 {
+	if quota <= 0 || used <= 0 {
+		return 0
+	}
+	if used >= quota {
+		return 10
+	}
+	// Exact overflow-safe floor(used * 10 / quota) for 0 < used < quota.
+	hi, lo := bits.Mul64(uint64(used), 10)
+	q, _ := bits.Div64(hi, lo, uint64(quota))
+	return int64(q)
+}
+
 func (s *Service) RecordUsageFromNode(nodeUUID, userID string, bytes int64, batchID string) error {
 	if bytes <= 0 {
 		return nil
+	}
+	if bytes > maxUsageBatchBytes {
+		return fmt.Errorf("%w: usage batch exceeds maximum allowed bytes", store.ErrInvalid)
 	}
 	if err := s.Store.UserOnNode(userID, nodeUUID); err != nil {
 		return err
@@ -383,29 +404,42 @@ func (s *Service) RecordUsageFromNode(nodeUUID, userID string, bytes int64, batc
 		if strings.TrimSpace(nodeUUID) != "" && before.LastUsageOp == dedupOp {
 			return nil
 		}
-		if err := inner.AddLedger(userID, "usage_dedup", dedupOp, bytes); errors.Is(err, store.ErrConflict) {
+		nodeMult := inner.NodeTrafficMultiplier(nodeUUID)
+		userMult := models.EffectiveTrafficMultiplier(before.TrafficMultiplier)
+		billedBytes := models.ScaleTrafficBytes(bytes, models.CombineTrafficMultipliers(nodeMult, userMult))
+		if err := inner.AddLedger(userID, "usage_dedup", dedupOp, billedBytes); errors.Is(err, store.ErrConflict) {
 			return nil
 		} else if err != nil {
 			return err
 		}
 
-		reset, err := inner.ApplyUserTrafficReset(userID, time.Now().UTC())
-		if err != nil {
-			return err
-		}
-		if reset {
-			prevUsed = 0
+		reset := false
+		if before.TrafficResetDay >= 1 && before.TrafficResetDay <= 31 {
+			var resetErr error
+			reset, resetErr = inner.ApplyUserTrafficReset(userID, time.Now().UTC())
+			if resetErr != nil {
+				return resetErr
+			}
+			if reset {
+				prevUsed = 0
+			}
 		}
 
 		lastOp := legacyOp
 		if strings.TrimSpace(nodeUUID) != "" {
 			lastOp = dedupOp
 		}
-		res := tx.Model(&models.NodeUser{}).Where("id = ?", userID).Updates(map[string]any{
-			"used_bytes":    gorm.Expr("used_bytes + ?", bytes),
+		updates := map[string]any{
 			"last_usage_op": lastOp,
 			"updated_at":    time.Now().UTC(),
-		})
+		}
+		if billedBytes > 0 {
+			updates["used_bytes"] = gorm.Expr(
+				"CASE WHEN used_bytes > ? - ? THEN ? ELSE used_bytes + ? END",
+				int64(math.MaxInt64), billedBytes, int64(math.MaxInt64), billedBytes,
+			)
+		}
+		res := tx.Model(&models.NodeUser{}).Where("id = ?", userID).Updates(updates)
 		if res.Error != nil {
 			return res.Error
 		}
@@ -429,7 +463,7 @@ func (s *Service) RecordUsageFromNode(nodeUUID, userID string, bytes int64, batc
 
 		if updated.QuotaBytes > 0 {
 			exhausted := updated.UsedBytes >= updated.QuotaBytes
-			crossedDecile := (prevUsed*10)/updated.QuotaBytes < (updated.UsedBytes*10)/updated.QuotaBytes
+			crossedDecile := usageDecile(prevUsed, updated.QuotaBytes) < usageDecile(updated.UsedBytes, updated.QuotaBytes)
 			if exhausted || crossedDecile {
 				nodes, err := inner.NodeUUIDsForUser(userID)
 				if err != nil {
@@ -531,6 +565,16 @@ func (s *Service) SyncDueTrafficResets(at time.Time) ([]string, error) {
 	}
 	var ids []string
 	for i := range users {
+		// Pre-check cycle key against the read-only snapshot so the 15s ticker
+		// opens zero SQLite write transactions when no user is actually due.
+		day := users[i].TrafficResetDay
+		if day < 1 || day > 31 {
+			continue
+		}
+		cycleKey := trafficreset.FromFields(&day, "", "").CycleKey(at)
+		if cycleKey == "" || cycleKey == users[i].TrafficResetCycle {
+			continue
+		}
 		id := users[i].ID
 		applied := false
 		err := s.Store.DB().Transaction(func(tx *gorm.DB) error {

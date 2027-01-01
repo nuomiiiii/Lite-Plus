@@ -284,8 +284,10 @@ func TestRPCClientsWithoutMCPOmitCapabilityFields(t *testing.T) {
 	node := sampleThemeClient(false, "secret-token")
 	node.MCPFull = true
 	node.MCPFullVersion = 1
+	node.ServiceProtection = true
+	node.ServiceProtectionVersion = 1
 	keys := jsonObjectKeys(t, rpcClientsWithoutMCP([]models.Client{node})[0])
-	for _, forbidden := range []string{"mcp_full", "mcp_full_version", "firewall", "firewall_version"} {
+	for _, forbidden := range []string{"mcp_full", "mcp_full_version", "firewall", "firewall_version", "service_protection", "service_protection_version"} {
 		if keys[forbidden] {
 			t.Fatalf("RPC client leaked %q", forbidden)
 		}

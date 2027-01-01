@@ -69,11 +69,8 @@ func TestSaveFirewallValidatesBeforeGrant(t *testing.T) {
 		t.Fatal("get must drop leftover inbound-origin rules after the inbound was deleted")
 	}
 	reconcile := extractGoFunc(string(src), "func reconcileOrphanInbound")
-	if strings.Contains(reconcile, "DispatchApply(") {
-		t.Fatal("get must not apply cleaned inbound rules without an exec grant")
-	}
-	if !strings.Contains(reconcile, "SaveIntent(") {
-		t.Fatal("get must persist cleaned inbound-origin rules locally")
+	if strings.Contains(reconcile, "DispatchApply(") || strings.Contains(reconcile, "SaveIntent(") || strings.Contains(reconcile, "SaveRulesInPlace(") {
+		t.Fatal("get must filter orphan inbound rules in the view only without mutating DB or dispatching apply")
 	}
 	view := extractGoFunc(string(src), "func firewallView")
 	if !strings.Contains(view, "firewall.ReportedStacks(client.IPv4, client.IPv6)") {

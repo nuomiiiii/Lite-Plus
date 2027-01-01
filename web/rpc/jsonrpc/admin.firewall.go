@@ -85,6 +85,7 @@ func adminSnapshotFirewall(ctx context.Context, req *rpc.JsonRpcRequest) (any, *
 		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
 	}
 	if reason := firewall.UnavailableReason(client); reason != "" {
+		row = reconcileOrphanInbound(client.UUID, row)
 		return firewallView(client, row, fwstore.SnapshotFromRow(row), false), nil
 	}
 	result, got, err := firewall.DispatchSnapshot(client.UUID)
@@ -94,8 +95,10 @@ func adminSnapshotFirewall(ctx context.Context, req *rpc.JsonRpcRequest) (any, *
 	if got {
 		_ = firewall.SaveCleanSnapshot(client.UUID, result)
 		row, _ = fwstore.Get(client.UUID)
+		row = reconcileOrphanInbound(client.UUID, row)
 		return firewallView(client, row, &result, true), nil
 	}
+	row = reconcileOrphanInbound(client.UUID, row)
 	return firewallView(client, row, fwstore.SnapshotFromRow(row), false), nil
 }
 
@@ -205,6 +208,9 @@ func adminAdoptFirewall(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc
 	}
 	snap.HostRules = firewall.DropOwnedHostNoise(snap.HostRules)
 	intent := fwstore.IntentFromRow(row)
+	if live, ok := liveInboundIDs(client.UUID); ok {
+		intent.Rules = firewall.DropOrphanInboundRules(intent.Rules, live)
+	}
 	wanted := map[string]struct{}{}
 	for _, key := range params.Keys {
 		key = strings.TrimSpace(key)
@@ -219,6 +225,7 @@ func adminAdoptFirewall(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc
 		}
 	}
 	adopted := 0
+	adoptedKeys := make([]string, 0, len(params.Keys))
 	for _, host := range snap.HostRules {
 		if _, ok := wanted[host.Key]; !ok || !host.Adoptable {
 			continue
@@ -239,6 +246,7 @@ func adminAdoptFirewall(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc
 			continue
 		}
 		intent.Rules = append(intent.Rules, rule)
+		adoptedKeys = append(adoptedKeys, host.Key)
 		priority++
 		adopted++
 	}
@@ -264,8 +272,8 @@ func adminAdoptFirewall(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc
 	appliedOK := got && result.Status == v2.FirewallStatusOK
 	disableOriginal := ""
 	disableOriginalError := ""
-	if params.DisableOriginal && appliedOK && len(params.Keys) > 0 {
-		adoptResult, adoptGot := firewall.DispatchAdopt(client.UUID, params.Keys)
+	if params.DisableOriginal && appliedOK && len(adoptedKeys) > 0 {
+		adoptResult, adoptGot := firewall.DispatchAdopt(client.UUID, adoptedKeys)
 		switch {
 		case !adoptGot:
 			disableOriginal = "timeout"
@@ -336,6 +344,7 @@ func adminInstallFirewall(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 		_ = firewall.SaveCleanSnapshot(client.UUID, result)
 		snap = &result
 	}
+	row = reconcileOrphanInbound(client.UUID, row)
 	view := firewallView(client, row, snap, got)
 	if got && result.Status != "" && result.Status != v2.FirewallStatusOK {
 		view["delivery_status"] = "failed"
@@ -374,12 +383,16 @@ func reconcileOrphanInbound(nodeUUID string, row *models.ClientFirewallIntent) *
 	if len(cleaned) == len(intent.Rules) {
 		return row
 	}
-	intent.Rules = cleaned
-	saved, err := fwstore.SaveIntent(nodeUUID, intent)
+	raw, err := json.Marshal(cleaned)
 	if err != nil {
 		return row
 	}
-	return saved
+	// Filter orphan inbound rules in the read-only response view without
+	// mutating the database during GET (which avoids TOCTOU clobbering and
+	// ungranted remote apply drift; adminSaveFirewall persists cleanup on save).
+	cloned := *row
+	cloned.RulesJSON = string(raw)
+	return &cloned
 }
 
 func loadFirewallClient(uuid string) (models.Client, *rpc.JsonRpcError) {

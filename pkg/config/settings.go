@@ -5,11 +5,14 @@ import (
 )
 
 const (
-	AdminDefaultPageSize    = 20
-	AdminDefaultPageSizeMin = 5
-	AdminDefaultPageSizeMax = 100
-	DefaultSitename         = "Lite-Plus"
-	DefaultSiteDescription  = "Lite-Plus"
+	AdminDefaultPageSize            = 20
+	AdminDefaultPageSizeMin         = 5
+	AdminDefaultPageSizeMax         = 100
+	DefaultRemoteIdleTimeoutMinutes = 30
+	RemoteIdleTimeoutMinMinutes     = 5
+	RemoteIdleTimeoutMaxMinutes     = 240
+	DefaultSitename                 = "Lite-Plus"
+	DefaultSiteDescription          = "Lite-Plus"
 )
 
 type Settings struct {
@@ -32,8 +35,9 @@ type Settings struct {
 	VisitorAuditEnabled    bool   `json:"visitor_audit_enabled" default:"false"`                    // 是否允许公开访客事件写入审计日志，默认 false
 	EulaAccepted           bool   `json:"eula_accepted" default:"false"`
 	BaseScriptsURLKey      string `json:"base_scripts_url" default:""`
-	AllowRemoteManagement  bool   `json:"allow_remote_management" default:"false"`
-	AllowMCP               bool   `json:"allow_mcp" default:"false"`
+	AllowRemoteManagement    bool   `json:"allow_remote_management" default:"false"`
+	RemoteIdleTimeoutMinutes int    `json:"remote_idle_timeout_minutes" default:"30"`
+	AllowMCP                 bool   `json:"allow_mcp" default:"false"`
 	MCPDefaultDurationMin  int    `json:"mcp_default_duration_minutes" default:"30"`
 	MCPMaxDurationMin      int    `json:"mcp_max_duration_minutes" default:"1440"`
 	MCPMaxConcurrency      int    `json:"mcp_max_concurrency" default:"4"`
@@ -91,8 +95,9 @@ const (
 	SiteFactoryDefaultsKey   = "site_factory_defaults_v2"
 	EulaAcceptedKey          = "eula_accepted"
 	BaseScriptsURLKey        = "base_scripts_url"
-	AllowRemoteManagementKey = "allow_remote_management"
-	AllowMCPKey              = "allow_mcp"
+	AllowRemoteManagementKey    = "allow_remote_management"
+	RemoteIdleTimeoutMinutesKey = "remote_idle_timeout_minutes"
+	AllowMCPKey                 = "allow_mcp"
 	MCPDefaultDurationMinKey = "mcp_default_duration_minutes"
 	MCPMaxDurationMinKey     = "mcp_max_duration_minutes"
 	MCPMaxConcurrencyKey     = "mcp_max_concurrency"

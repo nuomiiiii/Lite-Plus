@@ -48,12 +48,9 @@ func (s *Store) GetNodeProfile(nodeUUID string) (*models.NodeProfile, error) {
 	if nodeUUID == "" {
 		return nil, ErrNotFound
 	}
-	if !s.db.Migrator().HasTable(&models.NodeProfile{}) {
-		return nil, ErrNotFound
-	}
 	var row models.NodeProfile
-	if err := s.db.First(&row, "node_uuid = ?", nodeUUID).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
+	if err := s.readDB().First(&row, "node_uuid = ?", nodeUUID).Error; err != nil {
+		if err == gorm.ErrRecordNotFound || strings.Contains(strings.ToLower(err.Error()), "no such table") {
 			return nil, ErrNotFound
 		}
 		return nil, err
@@ -62,27 +59,43 @@ func (s *Store) GetNodeProfile(nodeUUID string) (*models.NodeProfile, error) {
 }
 
 func (s *Store) ListNodeProfiles() ([]models.NodeProfile, error) {
-	if !s.db.Migrator().HasTable(&models.NodeProfile{}) {
-		return nil, nil
-	}
 	var rows []models.NodeProfile
-	if err := s.db.Order("node_uuid ASC").Find(&rows).Error; err != nil {
+	if err := s.readDB().Order("node_uuid ASC").Find(&rows).Error; err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "no such table") {
+			return nil, nil
+		}
 		return nil, err
 	}
 	return rows, nil
 }
 
+func (s *Store) NodeTrafficMultiplier(nodeUUID string) float64 {
+	row, err := s.GetNodeProfile(nodeUUID)
+	if err != nil || row == nil {
+		return 1
+	}
+	return models.EffectiveTrafficMultiplier(row.TrafficMultiplier)
+}
+
 func (s *Store) UpsertNodeProfile(nodeUUID, dialStack string, xrayDoH *[]string) (*models.NodeProfile, error) {
+	return s.UpsertNodeProfileWithMultiplier(nodeUUID, dialStack, xrayDoH, nil, false)
+}
+
+func (s *Store) UpsertNodeProfileWithMultiplier(nodeUUID, dialStack string, xrayDoH *[]string, trafficMultiplier *float64, setMultiplier bool) (*models.NodeProfile, error) {
 	nodeUUID = strings.TrimSpace(nodeUUID)
 	if nodeUUID == "" {
 		return nil, ErrNotFound
 	}
+	dialStackProvided := strings.TrimSpace(dialStack) != ""
 	row := models.NodeProfile{
 		NodeUUID:  nodeUUID,
 		DialStack: NormalizeDialStack(dialStack),
 		UpdatedAt: time.Now().UTC(),
 	}
-	columns := []string{"dial_stack", "updated_at"}
+	columns := []string{"updated_at"}
+	if dialStackProvided {
+		columns = append(columns, "dial_stack")
+	}
 	if xrayDoH != nil {
 		doh, err := normalizeXrayDoH(*xrayDoH)
 		if err != nil {
@@ -90,6 +103,14 @@ func (s *Store) UpsertNodeProfile(nodeUUID, dialStack string, xrayDoH *[]string)
 		}
 		row.XrayDoH = doh
 		columns = append(columns, "xray_doh")
+	}
+	if setMultiplier {
+		norm, err := models.NormalizeTrafficMultiplier(trafficMultiplier)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
+		}
+		row.TrafficMultiplier = norm
+		columns = append(columns, "traffic_multiplier")
 	}
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		before, err := New(tx).GetNodeProfile(nodeUUID)
@@ -104,7 +125,11 @@ func (s *Store) UpsertNodeProfile(nodeUUID, dialStack string, xrayDoH *[]string)
 		}).Create(&row).Error; err != nil {
 			return err
 		}
-		if NormalizeDialStack(before.DialStack) == row.DialStack && (xrayDoH == nil || slices.Equal(before.XrayDoH, row.XrayDoH)) {
+		effectiveStack := NormalizeDialStack(before.DialStack)
+		if dialStackProvided {
+			effectiveStack = row.DialStack
+		}
+		if NormalizeDialStack(before.DialStack) == effectiveStack && (xrayDoH == nil || slices.Equal(before.XrayDoH, row.XrayDoH)) {
 			return nil
 		}
 		// Invalidate results and in-flight probes together. The entry did not

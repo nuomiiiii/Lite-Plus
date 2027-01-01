@@ -27,7 +27,7 @@ func Get(clientUUID string) (*models.ClientFirewallIntent, error) {
 		return nil, nil
 	}
 	var row models.ClientFirewallIntent
-	err := dbcore.GetDBInstance().Where("client = ?", clientUUID).Take(&row).Error
+	err := dbcore.GetReadDBInstance().Where("client = ?", clientUUID).Take(&row).Error
 	if err == gorm.ErrRecordNotFound {
 		return nil, nil
 	}
@@ -37,6 +37,56 @@ func Get(clientUUID string) (*models.ClientFirewallIntent, error) {
 	return &row, nil
 }
 
+// GetRulesByClients batch-loads only rules_json (avoiding large snapshot_json
+// overflow pages) from the read-only pool for the requested client UUIDs.
+func GetRulesByClients(uuids []string) (map[string][]v2.FirewallRule, error) {
+	out := make(map[string][]v2.FirewallRule)
+	if len(uuids) == 0 {
+		return out, nil
+	}
+	seen := make(map[string]struct{}, len(uuids))
+	clean := make([]string, 0, len(uuids))
+	for _, id := range uuids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		clean = append(clean, id)
+	}
+	if len(clean) == 0 {
+		return out, nil
+	}
+	const chunkSize = 200
+	for start := 0; start < len(clean); start += chunkSize {
+		end := start + chunkSize
+		if end > len(clean) {
+			end = len(clean)
+		}
+		var rows []struct {
+			Client    string `gorm:"column:client"`
+			RulesJSON string `gorm:"column:rules_json"`
+		}
+		if err := dbcore.GetReadDBInstance().Model(&models.ClientFirewallIntent{}).
+			Select("client", "rules_json").
+			Where("client IN ?", clean[start:end]).
+			Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			rules := []v2.FirewallRule{}
+			if strings.TrimSpace(row.RulesJSON) != "" {
+				_ = json.Unmarshal([]byte(row.RulesJSON), &rules)
+			}
+			out[row.Client] = rules
+		}
+	}
+	return out, nil
+}
+
 func SaveIntent(clientUUID string, intent v2.FirewallIntent) (*models.ClientFirewallIntent, error) {
 	clientUUID = strings.TrimSpace(clientUUID)
 	now := time.Now().UTC()
@@ -44,33 +94,40 @@ func SaveIntent(clientUUID string, intent v2.FirewallIntent) (*models.ClientFire
 	if err != nil {
 		return nil, err
 	}
-	row, err := Get(clientUUID)
-	if err != nil {
-		return nil, err
-	}
-	if row == nil {
-		row = &models.ClientFirewallIntent{
-			Client:    clientUUID,
-			CreatedAt: now,
-		}
-	}
 	v2.UnifyPairedPolicy(&intent)
-	row.Revision++
-	row.BlockPing4 = intent.BlockPing4
-	row.BlockPing6 = intent.BlockPing6
-	row.DefaultDeny4 = intent.DefaultDeny4
-	row.DefaultDeny6 = intent.DefaultDeny6
-	row.SshPort = strings.TrimSpace(intent.SshPort)
-	row.OmitKeep = strings.Join(intent.OmitKeep, ",")
-	row.RulesJSON = string(raw)
-	row.DeliveryStatus = DeliveryPending
-	row.DeliveryError = ""
-	row.UpdatedAt = now
-	row.DeliveryUpdatedAt = &now
-	err = dbcore.GetDBInstance().Clauses(clause.OnConflict{
-		UpdateAll: true,
-	}).Create(row).Error
-	return row, err
+	var saved *models.ClientFirewallIntent
+	err = dbcore.GetDBInstance().Transaction(func(tx *gorm.DB) error {
+		var row models.ClientFirewallIntent
+		qerr := tx.Where("client = ?", clientUUID).Take(&row).Error
+		if qerr == gorm.ErrRecordNotFound {
+			row = models.ClientFirewallIntent{
+				Client:    clientUUID,
+				CreatedAt: now,
+			}
+		} else if qerr != nil {
+			return qerr
+		}
+		row.Revision++
+		row.BlockPing4 = intent.BlockPing4
+		row.BlockPing6 = intent.BlockPing6
+		row.DefaultDeny4 = intent.DefaultDeny4
+		row.DefaultDeny6 = intent.DefaultDeny6
+		row.SshPort = strings.TrimSpace(intent.SshPort)
+		row.OmitKeep = strings.Join(intent.OmitKeep, ",")
+		row.RulesJSON = string(raw)
+		row.DeliveryStatus = DeliveryPending
+		row.DeliveryError = ""
+		row.UpdatedAt = now
+		row.DeliveryUpdatedAt = &now
+		if err := tx.Clauses(clause.OnConflict{
+			UpdateAll: true,
+		}).Create(&row).Error; err != nil {
+			return err
+		}
+		saved = &row
+		return nil
+	})
+	return saved, err
 }
 
 func IntentFromRow(row *models.ClientFirewallIntent) v2.FirewallIntent {
@@ -108,11 +165,11 @@ func HealPairedPolicy(row *models.ClientFirewallIntent) (bool, error) {
 	}
 	now := time.Now().UTC()
 	if err := dbcore.GetDBInstance().Model(row).Updates(map[string]any{
-		"block_ping_v4":   intent.BlockPing4,
-		"block_ping_v6":   intent.BlockPing6,
-		"default_deny_v4": intent.DefaultDeny4,
-		"default_deny_v6": intent.DefaultDeny6,
-		"updated_at":      now,
+		"block_ping4":   intent.BlockPing4,
+		"block_ping6":   intent.BlockPing6,
+		"default_deny4": intent.DefaultDeny4,
+		"default_deny6": intent.DefaultDeny6,
+		"updated_at":    now,
 	}).Error; err != nil {
 		return false, err
 	}
@@ -144,20 +201,46 @@ func splitOmitKeep(raw string) []string {
 	return out
 }
 
-func MarkDelivery(clientUUID, status, message string, appliedRevision uint64) error {
+func MarkDelivery(clientUUID, status, message string, targetRevision, appliedRevision uint64) error {
 	now := time.Now().UTC()
-	updates := map[string]any{
-		"delivery_status":     status,
-		"delivery_error":      strings.TrimSpace(message),
-		"delivery_updated_at": now,
-		"updated_at":          now,
-	}
-	if appliedRevision > 0 {
-		updates["applied_revision"] = appliedRevision
-	}
-	return dbcore.GetDBInstance().Model(&models.ClientFirewallIntent{}).
-		Where("client = ?", clientUUID).
-		Updates(updates).Error
+	return dbcore.GetDBInstance().Transaction(func(tx *gorm.DB) error {
+		var row models.ClientFirewallIntent
+		if err := tx.Where("client = ?", clientUUID).Take(&row).Error; err != nil {
+			if err == gorm.ErrRecordNotFound {
+				return nil
+			}
+			return err
+		}
+		updates := map[string]any{
+			"updated_at": now,
+		}
+		if appliedRevision > row.AppliedRevision && appliedRevision <= row.Revision {
+			updates["applied_revision"] = appliedRevision
+		}
+		// Reject mismatched revisions (including zero or unsaved future
+		// revisions), reject DeliveryApplied without matching appliedRevision,
+		// and prevent trailing sent/queued dispatch writes from downgrading an
+		// already-applied revision while still allowing a forced SyncOnConnect
+		// re-apply of the current revision to report failures.
+		mismatchRev := row.Revision == 0 || targetRevision != row.Revision
+		invalidApplied := status == DeliveryApplied && appliedRevision != row.Revision
+		alreadyApplied := row.DeliveryStatus == DeliveryApplied && row.AppliedRevision >= row.Revision &&
+			(status == DeliverySent || status == DeliveryQueued)
+		if mismatchRev || invalidApplied || alreadyApplied {
+			if len(updates) == 1 {
+				return nil
+			}
+			return tx.Model(&models.ClientFirewallIntent{}).
+				Where("client = ?", clientUUID).
+				Updates(updates).Error
+		}
+		updates["delivery_status"] = status
+		updates["delivery_error"] = strings.TrimSpace(message)
+		updates["delivery_updated_at"] = now
+		return tx.Model(&models.ClientFirewallIntent{}).
+			Where("client = ?", clientUUID).
+			Updates(updates).Error
+	})
 }
 
 func RevertSshPort(clientUUID, port string) error {
@@ -172,6 +255,47 @@ func RevertSshPort(clientUUID, port string) error {
 			"ssh_port":   strings.TrimSpace(port),
 			"updated_at": now,
 		}).Error
+}
+
+func CompleteApplyResult(clientUUID, status, message string, targetRevision, appliedRevision uint64, disableDefaultDeny bool, snapshot v2.FirewallResultParams) error {
+	rawSnapshot, err := json.Marshal(snapshot)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	return dbcore.GetDBInstance().Transaction(func(tx *gorm.DB) error {
+		var row models.ClientFirewallIntent
+		if err := tx.Where("client = ?", clientUUID).Take(&row).Error; err != nil {
+			if err == gorm.ErrRecordNotFound {
+				return nil
+			}
+			return err
+		}
+		updates := map[string]any{
+			"snapshot_json": string(rawSnapshot),
+			"snapshot_at":   now,
+			"updated_at":    now,
+		}
+		if appliedRevision > row.AppliedRevision && appliedRevision <= row.Revision {
+			updates["applied_revision"] = appliedRevision
+		}
+		mismatchRev := row.Revision == 0 || targetRevision != row.Revision
+		invalidApplied := status == DeliveryApplied && appliedRevision != row.Revision
+		alreadyApplied := row.DeliveryStatus == DeliveryApplied && row.AppliedRevision >= row.Revision &&
+			(status == DeliverySent || status == DeliveryQueued)
+		if !mismatchRev && !invalidApplied && !alreadyApplied {
+			updates["delivery_status"] = status
+			updates["delivery_error"] = strings.TrimSpace(message)
+			updates["delivery_updated_at"] = now
+		}
+		if disableDefaultDeny {
+			updates["default_deny4"] = false
+			updates["default_deny6"] = false
+		}
+		return tx.Model(&models.ClientFirewallIntent{}).
+			Where("client = ?", clientUUID).
+			Updates(updates).Error
+	})
 }
 
 func SaveSnapshot(clientUUID string, snapshot v2.FirewallResultParams) error {
@@ -202,8 +326,10 @@ func SnapshotFromRow(row *models.ClientFirewallIntent) *v2.FirewallResultParams 
 
 func DueApplies() ([]models.ClientFirewallIntent, error) {
 	var rows []models.ClientFirewallIntent
-	err := dbcore.GetDBInstance().
-		Where("revision > applied_revision AND delivery_status IN ?", []string{DeliveryPending, DeliveryQueued, DeliverySent, DeliveryFailed}).
+	// Literal status values let SQLite's prepare-time planner match the partial
+	// index idx_client_firewall_intents_due.
+	err := dbcore.GetReadDBInstance().
+		Where("revision > 0 AND delivery_status IN ('pending', 'queued', 'sent', 'failed')").
 		Find(&rows).Error
 	return rows, err
 }
@@ -217,9 +343,9 @@ func DisableDefaultDeny(clientUUID string) error {
 	return dbcore.GetDBInstance().Model(&models.ClientFirewallIntent{}).
 		Where("client = ?", clientUUID).
 		Updates(map[string]any{
-			"default_deny_v4": false,
-			"default_deny_v6": false,
-			"updated_at":      now,
+			"default_deny4": false,
+			"default_deny6": false,
+			"updated_at":    now,
 		}).Error
 }
 
@@ -228,19 +354,29 @@ func DeleteClient(clientUUID string) error {
 }
 
 func EnsureRow(clientUUID string) (*models.ClientFirewallIntent, error) {
-	row, err := Get(clientUUID)
-	if err != nil || row != nil {
-		return row, err
+	clientUUID = strings.TrimSpace(clientUUID)
+	if clientUUID == "" {
+		return nil, nil
+	}
+	db := dbcore.GetDBInstance()
+	var row models.ClientFirewallIntent
+	if err := db.Where("client = ?", clientUUID).Take(&row).Error; err == nil {
+		return &row, nil
+	} else if err != gorm.ErrRecordNotFound {
+		return nil, err
 	}
 	now := time.Now().UTC()
-	row = &models.ClientFirewallIntent{
+	fresh := models.ClientFirewallIntent{
 		Client:    clientUUID,
 		RulesJSON: "[]",
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	if err := dbcore.GetDBInstance().Create(row).Error; err != nil {
+	if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&fresh).Error; err != nil {
 		return nil, err
 	}
-	return row, nil
+	if err := db.Where("client = ?", clientUUID).Take(&row).Error; err != nil {
+		return nil, err
+	}
+	return &row, nil
 }

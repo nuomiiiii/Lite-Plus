@@ -127,8 +127,8 @@ func normalizedArchivePath(name string) (string, error) {
 	return cleaned, nil
 }
 
-// ValidateArchive requires the upstream-compatible root layout and bounds all
-// archive entries before the startup path is allowed to replace current data.
+// ValidateArchive requires the Lite root layout and bounds all archive entries
+// before the startup path is allowed to replace current data.
 func ValidateArchive(archivePath string) error {
 	reader, err := zip.OpenReader(archivePath)
 	if err != nil {

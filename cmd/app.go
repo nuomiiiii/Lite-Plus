@@ -34,7 +34,6 @@ import (
 	"github.com/nuomiiiii/lite/pkg/config"
 	"github.com/nuomiiiii/lite/pkg/corn"
 	"github.com/nuomiiiii/lite/pkg/metric"
-	"github.com/nuomiiiii/lite/pkg/migrations"
 	"github.com/nuomiiiii/lite/pkg/timeutil"
 	"github.com/nuomiiiii/lite/utils"
 	"github.com/nuomiiiii/lite/utils/cloudflared"
@@ -43,6 +42,7 @@ import (
 	logger "github.com/nuomiiiii/lite/utils/log"
 	"github.com/nuomiiiii/lite/utils/messageSender"
 	"github.com/nuomiiiii/lite/utils/notifier"
+	"github.com/nuomiiiii/lite/utils/requestscheme"
 	"github.com/nuomiiiii/lite/utils/tcplisten"
 	agent_runtime "github.com/nuomiiiii/lite/web/agent"
 	"github.com/nuomiiiii/lite/web/api"
@@ -254,14 +254,6 @@ func (a *App) InitStores() error {
 		return metricstore.CloseStoreContext(ctx)
 	})
 
-	if err := migrations.RunMetricStoreMigrations(migrations.MetricContext{
-		DB:    dbcore.GetDBInstance(),
-		Store: metricstore.GetStore(),
-	}); err != nil {
-		auditlog.Event("", "", "error", "audit.metric_oneshot_fail", map[string]string{"error": err.Error()})
-		return fmt.Errorf("metric store one-shot migrations failed: %w", err)
-	}
-
 	// 存储后端切换时把上一个 metrics 目标库的数据搬运到当前目标（失败即启动失败）。
 	if err := metricstore.RunStartupMigration(); err != nil {
 		auditlog.Event("", "", "error", "audit.metric_startup_fail", map[string]string{"error": err.Error()})
@@ -296,10 +288,9 @@ func (a *App) InitStores() error {
 	if orphanResult.Entities > 0 || orphanResult.PingTasks > 0 || orphanResult.PingAssignments > 0 {
 		logger.Infof("metricstore", "Removed orphaned metric data (entities=%d ping_tasks=%d ping_assignments=%d)", orphanResult.Entities, orphanResult.PingTasks, orphanResult.PingAssignments)
 	}
+	// CloseStoreContext stops any active migration, locks out new migrations,
+	// flushes and stops this batcher, and closes the metric store in order.
 	metricstore.StartReportBatcher()
-	a.addCleanup("metric-report-batcher", func(ctx context.Context) error {
-		return metricstore.StopReportBatcher(ctx)
-	})
 	return nil
 }
 
@@ -312,6 +303,7 @@ func processPendingMetricCleanupAtStartup(db *gorm.DB) {
 var (
 	hasPendingRestoreFn        = dbcore.HasPendingRestore
 	invalidateRestoredSessions = accounts.InvalidateAllSessions
+	revokeMCPAfterRestore      = func() error { return mcp.RevokeAllActive("backup_restored") }
 	commitPendingRestoreFn     = dbcore.CommitPendingRestore
 	revokeRemoteAfterRestore   = remotectl.RevokeAll
 )
@@ -326,6 +318,9 @@ func (a *App) CommitRestore() error {
 	}
 	if err := invalidateRestoredSessions(); err != nil {
 		return fmt.Errorf("invalidate restored login sessions: %w", err)
+	}
+	if err := revokeMCPAfterRestore(); err != nil {
+		return fmt.Errorf("revoke restored MCP leases: %w", err)
 	}
 	if err := commitPendingRestoreFn(); err != nil {
 		return fmt.Errorf("commit verified backup restore: %w", err)
@@ -412,6 +407,7 @@ func (a *App) RunInstallGuide() (bool, error) {
 	defer controller.Deactivate()
 
 	r := gin.New()
+	configureTrustedProxies(r)
 	r.Use(logger.GinLogger())
 	r.Use(logger.GinRecovery())
 	r.Use(func(c *gin.Context) {
@@ -478,6 +474,7 @@ func (a *App) RunMetricStorageUpgrade(summary metric.SQLiteMigrationSummary) (bo
 	defer controller.Deactivate()
 
 	r := gin.New()
+	configureTrustedProxies(r)
 	r.Use(logger.GinLogger())
 	r.Use(logger.GinRecovery())
 	cors := security.NewCorsController(a.settings.CorsOriginCheckEnabled, a.settings.CorsAllowedOrigins)
@@ -558,6 +555,12 @@ func (a *App) StartBackground() error {
 		return nil
 	})
 
+	stopMemoryRelease := startServerMemoryRelease()
+	a.addCleanup("memory-release", func(context.Context) error {
+		stopMemoryRelease()
+		return nil
+	})
+
 	stopExecTimeoutSweep := startExpiredExecEventSweep()
 	a.addCleanup("exec-event-timeout", func(context.Context) error {
 		stopExecTimeoutSweep()
@@ -586,13 +589,17 @@ func (a *App) StartBackground() error {
 	dispatchStop := make(chan struct{})
 	go func() {
 		tick := time.NewTicker(15 * time.Second)
+		reconcileTick := time.NewTicker(5 * time.Minute)
 		defer tick.Stop()
+		defer reconcileTick.Stop()
 		for {
 			select {
 			case <-dispatchStop:
 				return
+			case <-reconcileTick.C:
+				_ = control.ReconcileMissingDeliveries(store.NewWithReadDBResolver(dbcore.GetDBInstance(), dbcore.GetReadDBInstance), "")
 			case <-tick.C:
-				st := store.New(dbcore.GetDBInstance())
+				st := store.NewWithReadDBResolver(dbcore.GetDBInstance(), dbcore.GetReadDBInstance)
 				_, _ = ops.New(st).SyncDueTrafficResets(time.Now().UTC())
 				_ = control.PushPending(st, "")
 				firewall.PushPending("")
@@ -605,7 +612,7 @@ func (a *App) StartBackground() error {
 		return nil
 	})
 
-	if err := cloudflared.AutoStart(GetEnvFirst("", "LITE_CLOUDFLARED_TOKEN", "KOMARI_CLOUDFLARED_TOKEN")); err != nil {
+	if err := cloudflared.AutoStart(strings.TrimSpace(os.Getenv("LITE_CLOUDFLARED_TOKEN"))); err != nil {
 		logger.Errorf("cloudflared", "failed to auto start: %v", err)
 	}
 	a.addCleanup("cloudflared", func(context.Context) error {
@@ -695,6 +702,7 @@ func (a *App) BuildRouter() error {
 		logger.Errorf("mcp", "Failed to clean interrupted MCP file transfers: %v", err)
 	}
 	r := gin.New()
+	configureTrustedProxies(r)
 	r.Use(logger.GinLogger())
 	r.Use(logger.GinRecovery())
 
@@ -806,30 +814,38 @@ func serveHTTP(server *http.Server) error {
 	return server.Serve(listener)
 }
 
-// Shutdown 优雅关闭：先停止接收新请求，再反序执行已登记的清理函数。
+const shutdownStepTimeout = 10 * time.Second
+
+// Shutdown 优雅关闭：先并发停止 HTTP 与内置 HTTPS 监听，再反序执行已登记的清理函数。
 func (a *App) Shutdown() error {
 	notifier.SuppressOfflineNotifications()
 	if a.dbReady {
 		auditlog.Event("", "", "info", "audit.server_shutdown", nil)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	// 先关闭 HTTP 服务，停止接收新请求。
+	httpCtx, httpCancel := context.WithTimeout(context.Background(), shutdownStepTimeout)
+	var httpWG sync.WaitGroup
 	if a.server != nil {
-		if err := a.server.Shutdown(ctx); err != nil {
-			logger.Infof("server", "HTTP server forced to shutdown: %v", err)
-		}
+		httpWG.Add(1)
+		go func() {
+			defer httpWG.Done()
+			if err := a.server.Shutdown(httpCtx); err != nil {
+				logger.Infof("server", "HTTP server forced to shutdown: %v", err)
+			}
+		}()
 	}
+	httpWG.Add(1)
+	go func() {
+		defer httpWG.Done()
+		if err := httpsserver.Default.Shutdown(httpCtx); err != nil {
+			logger.Infof("https", "Built-in HTTPS server forced to shutdown: %v", err)
+		}
+	}()
+	httpWG.Wait()
+	httpCancel()
 
-	// 反序释放资源（后进先出）。
-	for i := len(a.cleanups) - 1; i >= 0; i-- {
-		c := a.cleanups[i]
-		if err := c.fn(ctx); err != nil {
-			logger.Errorf("server", "cleanup %q failed: %v", c.name, err)
-		}
-	}
+	// 反序释放资源（后进先出），每步独立超时避免前置清理耗尽后续落盘关闭预算。
+	a.runCleanups(shutdownStepTimeout)
 	return nil
 }
 
@@ -838,12 +854,17 @@ func (a *App) onFatal(err error) {
 	if a.dbReady {
 		auditlog.Event("", "", "error", "audit.server_fatal", map[string]string{"error": err.Error()})
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	a.runCleanups(shutdownStepTimeout)
+}
+
+func (a *App) runCleanups(perStepTimeout time.Duration) {
 	for i := len(a.cleanups) - 1; i >= 0; i-- {
 		c := a.cleanups[i]
-		if cerr := c.fn(ctx); cerr != nil {
-			logger.Errorf("server", "cleanup %q failed: %v", c.name, cerr)
+		stepCtx, stepCancel := context.WithTimeout(context.Background(), perStepTimeout)
+		err := c.fn(stepCtx)
+		stepCancel()
+		if err != nil {
+			logger.Errorf("server", "cleanup %q failed: %v", c.name, err)
 		}
 	}
 }
@@ -882,7 +903,7 @@ func registerScheduledWork() {
 	if err := corn.AddFunc("nodemgt:cert-renew", "@every 15m", func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 		defer cancel()
-		if err := control.RenewDue(ctx, store.New(dbcore.GetDBInstance()), time.Now().UTC(), false); err != nil {
+		if err := control.RenewDue(ctx, store.NewWithReadDBResolver(dbcore.GetDBInstance(), dbcore.GetReadDBInstance), time.Now().UTC(), false); err != nil {
 			logger.Warnf("nodemgt", "cert auto-renew: %v", err)
 		}
 	}); err != nil {
@@ -917,7 +938,7 @@ func registerScheduledWork() {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 		defer cancel()
-		if err := control.RenewDue(ctx, store.New(dbcore.GetDBInstance()), time.Now().UTC(), false); err != nil {
+		if err := control.RenewDue(ctx, store.NewWithReadDBResolver(dbcore.GetDBInstance(), dbcore.GetReadDBInstance), time.Now().UTC(), false); err != nil {
 			logger.Warnf("nodemgt", "cert auto-renew: %v", err)
 		}
 	}()
@@ -942,15 +963,33 @@ func cleanupScheduledData() {
 	if err := tasks.CleanupReturnRouteEvents(); err != nil {
 		logger.Errorf("server", "Failed to clean expired return route events: %v", err)
 	}
-	if err := store.New(dbcore.GetDBInstance()).CleanupExpired(time.Now().UTC()); err != nil {
+	if err := store.NewWithReadDBResolver(dbcore.GetDBInstance(), dbcore.GetReadDBInstance).CleanupExpired(time.Now().UTC()); err != nil {
 		logger.Errorf("server", "Failed to clean nodemgt retention data: %v", err)
 	}
 	if err := protstore.PruneExpiredActivity(time.Now().UTC()); err != nil {
 		logger.Errorf("server", "Failed to clean protection activity: %v", err)
 	}
+	dbcore.OptimizeMainDB(context.Background())
+}
+
+func configureTrustedProxies(r *gin.Engine) {
+	if r == nil {
+		return
+	}
+	proxies, invalidFallback := requestscheme.ConfiguredGinTrustedProxiesWithStatus()
+	if invalidFallback {
+		logger.Errorf("server", "Invalid LITE_TRUSTED_PROXIES (%q); falling back to loopback proxies", strings.TrimSpace(os.Getenv("LITE_TRUSTED_PROXIES")))
+	}
+	if err := r.SetTrustedProxies(proxies); err != nil {
+		logger.Errorf("server", "Invalid LITE_TRUSTED_PROXIES (%q): %v; falling back to loopback proxies", strings.TrimSpace(os.Getenv("LITE_TRUSTED_PROXIES")), err)
+		_ = r.SetTrustedProxies(requestscheme.DefaultGinTrustedProxies())
+	}
 }
 
 func compactMetricStore(ctx context.Context) {
+	if !metricCompactIdle.shouldRun() {
+		return
+	}
 	compactCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 
@@ -963,6 +1002,7 @@ func compactMetricStore(ctx context.Context) {
 		return
 	}
 	cycleWritten, cycleErr := metricCompactCycle.finish()
+	metricCompactIdle.record(cycleWritten, cycleErr == nil)
 	if cycleErr != nil {
 		logger.Errorf("server", "Metric store compact cycle finished after writing %d rollup buckets: %v", cycleWritten, cycleErr)
 		return
@@ -971,6 +1011,40 @@ func compactMetricStore(ctx context.Context) {
 		logger.Infof("server", "Metric store compacted %d rollup buckets", cycleWritten)
 	}
 }
+
+const maxCompactIdleSkipTicks = 5
+
+type metricCompactBackoff struct {
+	mu           sync.Mutex
+	skipLeft     int
+	idleInterval int
+}
+
+func (b *metricCompactBackoff) shouldRun() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.skipLeft > 0 {
+		b.skipLeft--
+		return false
+	}
+	return true
+}
+
+func (b *metricCompactBackoff) record(written int, idleCycleCompleted bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if written > 0 || !idleCycleCompleted {
+		b.idleInterval = 0
+		b.skipLeft = 0
+		return
+	}
+	if b.idleInterval < maxCompactIdleSkipTicks {
+		b.idleInterval++
+	}
+	b.skipLeft = b.idleInterval
+}
+
+var metricCompactIdle metricCompactBackoff
 
 type metricCompactCycleState struct {
 	sync.Mutex

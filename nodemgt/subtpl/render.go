@@ -23,7 +23,16 @@ type Document struct {
 }
 
 func cleanName(name string) string {
-	name = strings.TrimSpace(strings.NewReplacer("\r", "_", "\n", "_", ",", "_", "=", "_").Replace(name))
+	var b strings.Builder
+	b.Grow(len(name))
+	for _, r := range name {
+		if isUnsafeSurgeRune(r) || r == ',' || r == '=' {
+			b.WriteByte('_')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	name = strings.TrimSpace(b.String())
 	if name == "" {
 		name = "Node"
 	}
@@ -238,6 +247,7 @@ func replaceSections(content string, replacements map[string]string) string {
 }
 
 func producer(client string) (substore.Producer, error) {
+	isSurge := client == "surge" || client == "surge-mac"
 	if client == "mihomo" {
 		client = "clashmeta"
 	}
@@ -245,7 +255,14 @@ func producer(client string) (substore.Producer, error) {
 		client = "surgemac"
 	}
 	// Producers may keep request options in receiver fields. Never share across requests.
-	return substore.NewProducerFactory().GetProducer(client)
+	base, err := substore.NewProducerFactory().GetProducer(client)
+	if err != nil {
+		return nil, err
+	}
+	if isSurge {
+		return &surgeVLESSProducer{inner: base}, nil
+	}
+	return base, nil
 }
 
 func Render(client string, tpl models.SubscriptionTemplate, nodes []sub.Node, extra []string) (Document, error) {
@@ -256,12 +273,16 @@ func Render(client string, tpl models.SubscriptionTemplate, nodes []sub.Node, ex
 	}
 	proxies, warnings := Proxies(nodes, extra)
 	doc.Warnings = append(doc.Warnings, warnings...)
+	if tpl.Kind == "loon" || tpl.Kind == "surge" {
+		sanitizeNativeProxyNames(proxies, nativeGroupNames(prepared))
+	}
 	prod, err := producer(client)
 	if err != nil {
 		return doc, err
 	}
 	filtered := []substore.Proxy{}
 	names := []string{}
+	droppedNames := map[string]bool{}
 	for _, p := range proxies {
 		outputType := "internal"
 		if tpl.Kind == "loon" || tpl.Kind == "surge" {
@@ -272,7 +293,11 @@ func Render(client string, tpl models.SubscriptionTemplate, nodes []sub.Node, ex
 		supported := e == nil
 		switch value := v.(type) {
 		case string:
-			supported = supported && strings.TrimSpace(value) != "" && strings.TrimSpace(value) != "[]"
+			trimmed := strings.TrimSpace(strings.ReplaceAll(value, "\r\n", "\n"))
+			supported = supported && trimmed != "" && trimmed != "[]"
+			if supported && (tpl.Kind == "loon" || tpl.Kind == "surge") {
+				supported = !strings.Contains(trimmed, "\n") && strings.IndexFunc(trimmed, isUnsafeSurgeRune) < 0 && !strings.HasPrefix(trimmed, "[")
+			}
 		case []substore.Proxy:
 			supported = supported && len(value) > 0
 		case []map[string]any:
@@ -281,6 +306,8 @@ func Render(client string, tpl models.SubscriptionTemplate, nodes []sub.Node, ex
 			supported = false
 		}
 		if !supported {
+			name := substore.GetString(p, "name")
+			droppedNames[name] = true
 			features := []string{substore.GetString(p, "type")}
 			if network := substore.GetString(p, "network"); network != "" {
 				features = append(features, network)
@@ -288,11 +315,20 @@ func Render(client string, tpl models.SubscriptionTemplate, nodes []sub.Node, ex
 			if substore.IsPresent(p, "reality-opts") {
 				features = append(features, "reality")
 			}
-			doc.Warnings = append(doc.Warnings, fmt.Sprintf("%s: unsupported by %s (%s)", substore.GetString(p, "name"), client, strings.Join(features, "/")))
+			doc.Warnings = append(doc.Warnings, fmt.Sprintf("%s: unsupported by %s (%s)", name, client, strings.Join(features, "/")))
 			continue
 		}
 		filtered = append(filtered, p)
 		names = append(names, substore.GetString(p, "name"))
+	}
+	if len(droppedNames) > 0 {
+		for _, p := range filtered {
+			for _, key := range []string{"underlying-proxy", "dialer-proxy"} {
+				if ref := strings.TrimSpace(substore.GetString(p, key)); ref != "" && droppedNames[ref] {
+					delete(p, key)
+				}
+			}
+		}
 	}
 	if len(names) == 0 {
 		names = []string{"DIRECT"}
@@ -337,6 +373,17 @@ func Render(client string, tpl models.SubscriptionTemplate, nodes []sub.Node, ex
 			if err != nil {
 				return doc, err
 			}
+			for _, block := range []string{proxyLines, chainLines} {
+				for _, ln := range strings.Split(strings.ReplaceAll(block, "\r\n", "\n"), "\n") {
+					t := strings.TrimSpace(ln)
+					if t == "" {
+						continue
+					}
+					if strings.HasPrefix(t, "[") || strings.IndexFunc(t, isUnsafeSurgeRune) >= 0 {
+						return doc, fmt.Errorf("unsafe loon proxy output line")
+					}
+				}
+			}
 			sections["proxy"], sections["proxy chain"] = proxyLines, chainLines
 		} else {
 			value, err := prod.Produce(filtered, "", &substore.ProduceOptions{ClientCompatibilityMode: true})
@@ -349,8 +396,8 @@ func Render(client string, tpl models.SubscriptionTemplate, nodes []sub.Node, ex
 				return doc, fmt.Errorf("unexpected native converter result")
 			}
 		}
-		doc.Body = replaceSections(prepared, sections)
-		doc.Body = strings.ReplaceAll(doc.Body, "__PROXY_NODES__", strings.Join(names, ", "))
+		expandedTemplate := strings.ReplaceAll(prepared, "__PROXY_NODES__", strings.Join(names, ", "))
+		doc.Body = replaceSections(expandedTemplate, sections)
 		if err := validateNativeReferences(doc.Body, names); err != nil {
 			return doc, err
 		}
@@ -448,16 +495,23 @@ func Render(client string, tpl models.SubscriptionTemplate, nodes []sub.Node, ex
 	return doc, nil
 }
 
+func isNativeCommentLine(t string) bool {
+	return t == "" || strings.HasPrefix(t, "#") || strings.HasPrefix(t, ";") || strings.HasPrefix(t, "//")
+}
+
 func nativeGroupNames(content string) []string {
 	section := ""
 	names := []string{}
 	for _, line := range strings.Split(content, "\n") {
 		t := strings.TrimSpace(line)
+		if isNativeCommentLine(t) {
+			continue
+		}
 		if strings.HasPrefix(t, "[") {
 			section = strings.ToLower(t)
 			continue
 		}
-		if section == "[proxy group]" && !strings.HasPrefix(t, "#") {
+		if section == "[proxy group]" {
 			if i := strings.Index(t, "="); i > 0 {
 				names = append(names, strings.TrimSpace(t[:i]))
 			}
@@ -536,18 +590,97 @@ func validateRouteReferences(route map[string]any, known map[string]bool) error 
 	return nil
 }
 
+func sanitizeNativeProxyNames(proxies []substore.Proxy, reservedGroups []string) {
+	rename := map[string]string{}
+	reserved := map[string]bool{
+		"DIRECT":         true,
+		"REJECT":         true,
+		"PROXY":          true,
+		"REJECT-DROP":    true,
+		"REJECT-TINYGIF": true,
+		"REJECT-NO-DROP": true,
+		"REJECT-200":     true,
+		"REJECT-IMG":     true,
+		"REJECT-DICT":    true,
+		"REJECT-ARRAY":   true,
+		"COMPATIBLE":     true,
+		"PASS":           true,
+	}
+	for _, g := range reservedGroups {
+		if key := strings.ToUpper(strings.TrimSpace(g)); key != "" {
+			reserved[key] = true
+		}
+	}
+	used := map[string]bool{}
+	for _, p := range proxies {
+		orig := substore.GetString(p, "name")
+		base := surgeCleanName(orig)
+		if base == "" {
+			base = "Node"
+		}
+		if reserved[strings.ToUpper(base)] {
+			base = "Node " + base
+		}
+		name := base
+		for n := 2; used[strings.ToUpper(name)] || reserved[strings.ToUpper(name)]; n++ {
+			name = fmt.Sprintf("%s (%d)", base, n)
+		}
+		p["name"] = name
+		used[strings.ToUpper(name)] = true
+		if orig != "" && orig != name {
+			rename[orig] = name
+		}
+	}
+	if len(rename) == 0 {
+		return
+	}
+	for _, p := range proxies {
+		for _, key := range []string{"underlying-proxy", "dialer-proxy"} {
+			if ref := strings.TrimSpace(substore.GetString(p, key)); ref != "" {
+				if next, ok := rename[ref]; ok {
+					p[key] = next
+				}
+			}
+		}
+	}
+}
+
 func validateNativeReferences(body string, nodes []string) error {
 	known := map[string]bool{"DIRECT": true, "REJECT": true, "REJECT-DROP": true, "REJECT-TINYGIF": true, "REJECT-NO-DROP": true}
-	for _, name := range nodes {
-		known[name] = true
+	section := ""
+	hasProxySection := false
+	for _, line := range strings.Split(body, "\n") {
+		t := strings.TrimSpace(line)
+		if isNativeCommentLine(t) {
+			continue
+		}
+		if strings.HasPrefix(t, "[") {
+			section = strings.ToLower(t)
+			if section == "[proxy]" || section == "[proxy chain]" {
+				hasProxySection = true
+			}
+			continue
+		}
+		if section == "[proxy]" || section == "[proxy chain]" {
+			if name, _, ok := strings.Cut(t, "="); ok {
+				if name = strings.TrimSpace(name); name != "" {
+					known[name] = true
+				}
+			}
+		}
+	}
+	if !hasProxySection {
+		for _, name := range nodes {
+			known[name] = true
+		}
 	}
 	for _, name := range nativeGroupNames(body) {
 		known[name] = true
 	}
-	section := ""
+	section = ""
 	for _, line := range strings.Split(body, "\n") {
 		t := strings.TrimSpace(line)
-		if t == "" || strings.HasPrefix(t, "#") || strings.HasPrefix(t, ";") {
+		if isNativeCommentLine(t) {
 			continue
 		}
 		if strings.HasPrefix(t, "[") {

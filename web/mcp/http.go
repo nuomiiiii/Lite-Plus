@@ -5,44 +5,20 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/nuomiiiii/lite/database/models"
 	"github.com/nuomiiiii/lite/utils"
 )
 
-const maxMCPRequestBodyBytes = 2 << 20
+const (
+	maxMCPRequestBodyBytes = 2 << 20
+	maxMCPBatchMessages    = 32
+)
 
 func handleMCP(c *gin.Context) {
-	if abortIfMCPDisabled(c) {
-		return
-	}
-	if !requireAllowedMCPOrigin(c) {
-		return
-	}
-	applyMCORS(c)
-	c.Header("Cache-Control", "no-store")
-	if siteAPIKey(c) {
-		mcpChallenge(c, "invalid_token", ErrAPIKeyForbidden.Error())
-		return
-	}
-	plain := bearerToken(c)
-	if plain == "" {
-		mcpChallenge(c, "invalid_token", "MCP access token is required")
-		return
-	}
-	now := time.Now().UTC()
-	_, lease, err := lookupAccess(plain, now)
-	if err != nil {
-		mcpChallenge(c, "invalid_token", "MCP access token is invalid or expired")
-		return
-	}
-	if abortIfMCPDisabled(c) {
-		return
-	}
-	if !isRemoteMgmtEnabled() {
-		mcpChallenge(c, "invalid_token", ErrRemoteDisabled.Error())
+	lease, ok := authenticateMCPBearer(c)
+	if !ok {
 		return
 	}
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxMCPRequestBodyBytes)
@@ -65,8 +41,15 @@ func handleMCP(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, jsonRPCError(nil, -32700, "parse error"))
 		return
 	}
+	if len(messages) > maxMCPBatchMessages {
+		c.JSON(http.StatusBadRequest, jsonRPCError(nil, -32600, "batch size exceeds limit"))
+		return
+	}
 	results := make([]any, 0, len(messages))
 	for _, message := range messages {
+		if c.Request.Context().Err() != nil {
+			break
+		}
 		if _, hasID := message["id"]; !hasID {
 			continue
 		}
@@ -83,6 +66,16 @@ func handleMCP(c *gin.Context) {
 	c.JSON(http.StatusOK, results[0])
 }
 
+func negotiateMCPProtocolVersion(params map[string]any) string {
+	requested, _ := params["protocolVersion"].(string)
+	switch requested {
+	case "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05":
+		return requested
+	default:
+		return "2025-11-25"
+	}
+}
+
 func dispatchRPC(c *gin.Context, lease models.MCPLease, message map[string]any) gin.H {
 	id := message["id"]
 	method, _ := message["method"].(string)
@@ -90,7 +83,7 @@ func dispatchRPC(c *gin.Context, lease models.MCPLease, message map[string]any) 
 	switch method {
 	case "initialize":
 		return jsonRPCResult(id, gin.H{
-			"protocolVersion": "2025-11-25",
+			"protocolVersion": negotiateMCPProtocolVersion(params),
 			"capabilities": gin.H{
 				"tools": gin.H{"listChanged": false},
 			},
@@ -98,10 +91,16 @@ func dispatchRPC(c *gin.Context, lease models.MCPLease, message map[string]any) 
 				"name":    "Lite",
 				"version": utils.CurrentVersion,
 			},
-			"instructions": "This MCP authorization grants terminal, exec, file management, and nodemgt (inbounds, outbounds, routes, forwarding chains, sync, and connectivity tests) on the selected Lite nodes until it expires or is revoked. It is not an administrator account.",
+			"instructions": "This MCP authorization grants monitoring inspection plus terminal, exec, file management, and nodemgt (inbounds, outbounds, routes, forwarding chains, sync, and connectivity tests) on the selected Lite nodes until it expires or is revoked. It is not an administrator account.",
 		})
 	case "ping":
 		return jsonRPCResult(id, gin.H{})
+	case "prompts/list":
+		return jsonRPCResult(id, gin.H{"prompts": []gin.H{}})
+	case "resources/list":
+		return jsonRPCResult(id, gin.H{"resources": []gin.H{}})
+	case "resources/templates/list":
+		return jsonRPCResult(id, gin.H{"resourceTemplates": []gin.H{}})
 	case "tools/list":
 		return jsonRPCResult(id, gin.H{"tools": toolDescriptors()})
 	case "tools/call":

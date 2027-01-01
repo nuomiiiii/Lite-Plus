@@ -28,6 +28,16 @@ func View(client models.Client) (map[string]any, error) {
 	for _, m := range memberships {
 		memberSet[m.GroupID] = m
 	}
+	allMembers, _ := protstore.ListAllMembers()
+	membersByGroup := make(map[string][]models.ProtectionGroupMember, len(groups))
+	memberUUIDs := make([]string, 0, len(allMembers))
+	for _, m := range allMembers {
+		membersByGroup[m.GroupID] = append(membersByGroup[m.GroupID], m)
+		memberUUIDs = append(memberUUIDs, m.Client)
+	}
+	clientsByUUID, _ := clients.GetClientsByUUIDs(memberUUIDs)
+	capsByUUID, _ := protstore.GetCapabilitiesByClients(memberUUIDs)
+
 	var groupViews []map[string]any
 	for _, group := range groups {
 		item := map[string]any{
@@ -42,8 +52,7 @@ func View(client models.Client) (map[string]any, error) {
 			item["delivery_status"] = m.DeliveryStatus
 			item["delivery_error"] = m.DeliveryError
 		}
-		members, _ := protstore.ListMembers(group.ID)
-		item["members"] = memberViews(members)
+		item["members"] = memberViewsPreloaded(membersByGroup[group.ID], clientsByUUID, capsByUUID)
 		groupViews = append(groupViews, item)
 	}
 	out := map[string]any{
@@ -252,21 +261,37 @@ func Unban(uuid, ip, groupID string, local bool) error {
 }
 
 func filterReadyMembers(uuids []string) ([]string, error) {
-	var ready []string
+	seen := make(map[string]struct{}, len(uuids))
+	clean := make([]string, 0, len(uuids))
 	for _, uuid := range uuids {
 		uuid = strings.TrimSpace(uuid)
 		if uuid == "" {
 			continue
 		}
-		client, err := clients.GetClientByUUID(uuid)
-		if err != nil {
+		if _, dup := seen[uuid]; dup {
+			continue
+		}
+		seen[uuid] = struct{}{}
+		clean = append(clean, uuid)
+	}
+	if len(clean) == 0 {
+		return nil, nil
+	}
+	clientsByUUID, err := clients.GetClientsByUUIDs(clean)
+	if err != nil {
+		return nil, err
+	}
+	capsByUUID, _ := protstore.GetCapabilitiesByClients(clean)
+	var ready []string
+	for _, uuid := range clean {
+		client, ok := clientsByUUID[uuid]
+		if !ok {
 			return nil, fmt.Errorf("节点不存在")
 		}
 		if !NodeSupports(client) {
 			continue
 		}
-		row, _ := protstore.GetConfig(uuid)
-		cap := protstore.CapabilityFromRow(row)
+		cap := capsByUUID[uuid]
 		if !clientLooksLinux(client, cap) {
 			continue
 		}
@@ -279,9 +304,22 @@ func filterReadyMembers(uuids []string) ([]string, error) {
 }
 
 func memberViews(members []models.ProtectionGroupMember) []map[string]any {
+	uuids := make([]string, 0, len(members))
+	for _, m := range members {
+		uuids = append(uuids, m.Client)
+	}
+	clientsByUUID, _ := clients.GetClientsByUUIDs(uuids)
+	capsByUUID, _ := protstore.GetCapabilitiesByClients(uuids)
+	return memberViewsPreloaded(members, clientsByUUID, capsByUUID)
+}
+
+func memberViewsPreloaded(
+	members []models.ProtectionGroupMember,
+	clientsByUUID map[string]models.Client,
+	capsByUUID map[string]*v2.ProtectionCapability,
+) []map[string]any {
 	out := make([]map[string]any, 0, len(members))
 	for _, member := range members {
-		client, err := clients.GetClientByUUID(member.Client)
 		item := map[string]any{
 			"uuid":             member.Client,
 			"applied_revision": member.AppliedRevision,
@@ -289,12 +327,11 @@ func memberViews(members []models.ProtectionGroupMember) []map[string]any {
 			"delivery_error":   member.DeliveryError,
 			"ready":            false,
 		}
-		if err == nil {
+		if client, ok := clientsByUUID[member.Client]; ok {
 			item["name"] = client.Name
 			item["online"] = agentOnline(client.UUID)
 			item["supported"] = NodeSupports(client)
-			row, _ := protstore.GetConfig(client.UUID)
-			if cap := protstore.CapabilityFromRow(row); cap != nil {
+			if cap := capsByUUID[client.UUID]; cap != nil {
 				item["ready"] = cap.RuntimeReady
 				item["capability"] = cap
 			}
@@ -390,6 +427,13 @@ func fanoutSharedBan(source string, hit v2.ProtectionBanReason) error {
 	if err != nil {
 		return err
 	}
+	peerUUIDs := make([]string, 0, len(members))
+	for _, m := range members {
+		if m.Client != source {
+			peerUUIDs = append(peerUUIDs, m.Client)
+		}
+	}
+	clientsByUUID, _ := clients.GetClientsByUUIDs(peerUUIDs)
 	shared := hit
 	shared.ReasonType = v2.ProtectionReasonShared
 	shared.SourceNode = source
@@ -397,8 +441,8 @@ func fanoutSharedBan(source string, hit v2.ProtectionBanReason) error {
 		if member.Client == source {
 			continue
 		}
-		client, err := clients.GetClientByUUID(member.Client)
-		if err != nil || !NodeSupports(client) {
+		client, ok := clientsByUUID[member.Client]
+		if !ok || !NodeSupports(client) {
 			_ = protstore.MarkMember(hit.GroupID, member.Client, protstore.DeliveryUnsupported, "节点未就绪", 0)
 			continue
 		}

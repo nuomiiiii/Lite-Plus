@@ -24,6 +24,8 @@ var themeNodeForbiddenJSONKeys = []string{
 	"mcp_full_version",
 	"firewall",
 	"firewall_version",
+	"service_protection",
+	"service_protection_version",
 	"traffic_reset_allowance",
 	"traffic_reset_cycle",
 	"created_at",

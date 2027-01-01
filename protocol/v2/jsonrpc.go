@@ -266,6 +266,7 @@ type EventParams struct {
 type RemoteRequestParams struct {
 	RequestID string `json:"request_id"`
 	Ticket    string `json:"ticket"`
+	StartDir  string `json:"start_dir,omitempty"`
 }
 
 type ConfigParams struct {

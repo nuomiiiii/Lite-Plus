@@ -16,8 +16,10 @@ import (
 )
 
 const (
-	transientOutputTTL      = 2 * time.Minute
-	maxTransientOutputBytes = 2 << 20
+	transientOutputTTL           = 2 * time.Minute
+	maxTransientOutputBytes      = 2 << 20
+	maxTransientOutputEntries    = 32
+	maxTransientOutputTotalBytes = 32 << 20
 )
 
 type transientOperationOutput struct {
@@ -27,21 +29,55 @@ type transientOperationOutput struct {
 }
 
 var (
-	opWaitMu          sync.Mutex
-	opWait            = map[string]chan struct{}{}
-	createOpMu        sync.Mutex
-	opTransientMu     sync.Mutex
-	opTransientOutput = map[string]transientOperationOutput{}
+	opWaitMu            sync.Mutex
+	opWait              = map[string]chan struct{}{}
+	createOpMu          sync.Mutex
+	opTransientMu       sync.Mutex
+	opTransientOutput   = map[string]transientOperationOutput{}
+	opTransientBytesSum int64
 )
+
+func deleteTransientOutputLocked(opID string) {
+	if prev, ok := opTransientOutput[opID]; ok {
+		opTransientBytesSum -= int64(len(prev.output))
+		if opTransientBytesSum < 0 {
+			opTransientBytesSum = 0
+		}
+		delete(opTransientOutput, opID)
+	}
+}
 
 func storeTransientOutput(opID, output string, truncated bool, now time.Time) {
 	opTransientMu.Lock()
+	defer opTransientMu.Unlock()
+	for id, entry := range opTransientOutput {
+		if !entry.expiresAt.After(now) {
+			deleteTransientOutputLocked(id)
+		}
+	}
+	deleteTransientOutputLocked(opID)
+	newBytes := int64(len(output))
+	for len(opTransientOutput) >= maxTransientOutputEntries ||
+		(opTransientBytesSum+newBytes > maxTransientOutputTotalBytes && len(opTransientOutput) > 0) {
+		var oldestID string
+		var oldestExp time.Time
+		for id, entry := range opTransientOutput {
+			if oldestID == "" || entry.expiresAt.Before(oldestExp) {
+				oldestID = id
+				oldestExp = entry.expiresAt
+			}
+		}
+		if oldestID == "" {
+			break
+		}
+		deleteTransientOutputLocked(oldestID)
+	}
 	opTransientOutput[opID] = transientOperationOutput{
 		output:    output,
 		truncated: truncated,
 		expiresAt: now.Add(transientOutputTTL),
 	}
-	opTransientMu.Unlock()
+	opTransientBytesSum += newBytes
 }
 
 func peekTransientOutput(opID string) (string, bool, bool) {
@@ -72,7 +108,7 @@ func takeTransientOutput(opID string) (string, bool, bool) {
 	opTransientMu.Lock()
 	entry, ok := opTransientOutput[opID]
 	if ok {
-		delete(opTransientOutput, opID)
+		deleteTransientOutputLocked(opID)
 	}
 	opTransientMu.Unlock()
 	if !ok || time.Now().UTC().After(entry.expiresAt) {
@@ -85,7 +121,7 @@ func pruneTransientOutputs(now time.Time) {
 	opTransientMu.Lock()
 	for id, entry := range opTransientOutput {
 		if !entry.expiresAt.After(now) {
-			delete(opTransientOutput, id)
+			deleteTransientOutputLocked(id)
 		}
 	}
 	opTransientMu.Unlock()
@@ -161,7 +197,7 @@ func clearOperationWaiter(id string, ch <-chan struct{}) {
 func runningOperationCount(leaseID string) int {
 	var count int64
 	_ = database().Model(&models.MCPOperation{}).
-		Where("lease_id = ? AND state IN ?", leaseID, []string{opAccepted, opRunning, opCancelRequested}).
+		Where("lease_id = ? AND finished_at IS NULL AND state IN ?", leaseID, []string{opAccepted, opRunning, opCancelRequested}).
 		Count(&count).Error
 	count += int64(remote.CountMCPLeaseSessions(leaseID))
 	return int(count)
@@ -280,6 +316,19 @@ func CompleteOperation(taskID, agentUUID string, params v2.TaskResultParams) boo
 	}
 	if op.ToolName == "file.transfer.upload" || op.ToolName == "file.transfer.download" {
 		if tr := findTransferByOperationID(op.LeaseID, op.ID); tr != nil && !tr.isTerminal() {
+			tr.mu.Lock()
+			curState := tr.State
+			tr.mu.Unlock()
+			if curState == transferStateReady {
+				// Download has already been finalized and staged for client retrieval;
+				// ignore any late agent task result so it cannot retroactively fail it.
+				return true
+			}
+			if mcpResultWeak(params) && tr.isAgentActivated() {
+				// Ignore stale delivery-timeout events once the agent has already
+				// connected to the HTTP transfer data plane.
+				return true
+			}
 			finalState := transferStateFailed
 			opState := state
 			if state == opExpired || state == opUnknown || mcpResultWeak(params) {
@@ -287,6 +336,8 @@ func CompleteOperation(taskID, agentUUID string, params v2.TaskResultParams) boo
 				opState = opExpired
 			} else if state == opCancelled {
 				finalState = transferStateCancelled
+			} else if finalState == transferStateFailed {
+				opState = opFailed
 			}
 			terminateTransfer(tr, finalState, params.Result, opState)
 			return true
@@ -464,11 +515,31 @@ func resolveIdempotentReuse(lease models.MCPLease, op models.MCPOperation, occup
 	return op, false, finishedOperationError(op)
 }
 
+func flushDeferredCallbacks(flushes []func()) {
+	for _, fn := range flushes {
+		if fn != nil {
+			fn()
+		}
+	}
+}
+
 func cancelLeaseOperations(leaseID string) {
 	stopLeaseOperations(leaseID, true)
 }
 
+func cancelLeaseOperationsDeferred(leaseID string) []func() {
+	return stopLeaseOperationsDeferred(leaseID, true)
+}
+
 func stopLeaseOperations(leaseID string, revoke bool) {
+	flushDeferredCallbacks(stopLeaseOperationsDeferred(leaseID, revoke))
+}
+
+func stopLeaseOperationsDeferred(leaseID string, revoke bool) []func() {
+	// Terminate active transfers first so their terminal audit summaries are
+	// persisted on MCPOperation before the generic loop stamps finished_at.
+	cancelLeaseTransfers(leaseID, revoke)
+
 	var ops []models.MCPOperation
 	_ = database().Where("lease_id = ? AND state IN ?", leaseID, []string{opAccepted, opRunning, opCancelRequested}).Find(&ops).Error
 	now := time.Now().UTC()
@@ -477,15 +548,18 @@ func stopLeaseOperations(leaseID string, revoke bool) {
 	if !revoke {
 		state = opCancelled
 	}
+	var flushes []func()
 	for _, op := range ops {
 		_ = database().Model(&op).Updates(map[string]any{
 			"state":       state,
 			"finished_at": now,
 		}).Error
-		agent_runtime.DispatchV2Event(op.AgentUUID, v2.MethodAgentMCPCancel, v2.MCPCancelParams{
+		if _, flush := agent_runtime.DispatchV2EventDeferred(op.AgentUUID, v2.MethodAgentMCPCancel, v2.MCPCancelParams{
 			OperationID: op.ID,
 			LeaseID:     leaseID,
-		})
+		}); flush != nil {
+			flushes = append(flushes, flush)
+		}
 		agent_runtime.RemoveV2EventsByTaskID(op.AgentUUID, op.ID)
 		agents[op.AgentUUID] = struct{}{}
 		signalOperation(op.ID)
@@ -507,12 +581,14 @@ func stopLeaseOperations(leaseID string, revoke bool) {
 			}
 		}
 		for uuid := range agents {
-			agent_runtime.DispatchV2Event(uuid, v2.MethodAgentMCPRevoke, v2.MCPRevokeParams{LeaseID: leaseID})
+			if _, flush := agent_runtime.DispatchV2EventDeferred(uuid, v2.MethodAgentMCPRevoke, v2.MCPRevokeParams{LeaseID: leaseID}); flush != nil {
+				flushes = append(flushes, flush)
+			}
 		}
 	}
 	forgetLeaseDownloads(leaseID)
-	cancelLeaseTransfers(leaseID, revoke)
 	remote.CloseMCPLeaseSessions(leaseID)
+	return flushes
 }
 
 func fileRequestID(opID string) string {

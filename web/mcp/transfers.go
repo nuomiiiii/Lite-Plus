@@ -36,7 +36,12 @@ const (
 	mcpTransferDiskFractionDenom  int64 = 5
 	mcpTransferActivateTTL              = 3 * time.Minute
 	mcpTransferIdleTTL                  = 5 * time.Minute
+	mcpTransferServedGraceTTL           = 2 * time.Minute
+	mcpTransferMaxLifetime              = 2 * time.Hour
 	mcpTransferCompletedRetention       = 5 * time.Minute
+	mcpTransferTerminalMemoryMax        = 512
+	mcpTransferChunkReadTimeout         = 60 * time.Second
+	mcpTransferChunkWriteTimeout        = 60 * time.Second
 	mcpTransferCopyBufBytes             = 64 << 10
 	mcpTransferMaxChunkOverhead   int64 = 1024
 	mcpTransferMaxServedIntervals       = 64
@@ -79,12 +84,19 @@ type byteInterval struct {
 
 type mcpTransfer struct {
 	// Lock ordering invariant across all code paths:
-	//   remoteDeliveryMu -> tr.ioMu -> mcpTransfersMu -> tr.mu
+	//   remoteDeliveryMu -> tr.dispatchMu -> mcpTransfersMu -> tr.mu
+	//   tr.ioMu          -> tr.dispatchMu -> mcpTransfersMu -> tr.mu
+	// tr.dispatchMu serializes V2 event enqueue/push (including bounded 5s
+	// WebSocket WriteJSON) and queue removal with terminal transitions; it is
+	// never held across chunk disk/HTTP streaming I/O or tr.ioMu. tr.ioMu
+	// serializes concurrent chunk I/O on a single transfer and is never acquired
+	// by terminateTransferWithDispatch, DrainMCPDelivery, or pruneExpiredTransfers.
 	// Never call GuardRemoteDelivery, DrainRemoteDelivery, loadLiveLease, or
 	// any function that may synchronously invoke revokeActiveLeases while
-	// holding tr.ioMu, mcpTransfersMu, or tr.mu.
-	mu   sync.Mutex
-	ioMu sync.Mutex
+	// holding tr.ioMu, tr.dispatchMu, mcpTransfersMu, or tr.mu.
+	mu         sync.Mutex
+	ioMu       sync.Mutex
+	dispatchMu sync.Mutex
 
 	ID                  string
 	LeaseID             string
@@ -102,11 +114,9 @@ type mcpTransfer struct {
 	ActualSHA256        string
 	AllowURLToken       bool
 	ClientServed        bool
+	ServedAt            time.Time
 	ServedIntervals     []byteInterval
 	ServedOverflow      bool
-	AgentServed         bool
-	AgentIntervals      []byteInterval
-	AgentOverflow       bool
 	CapabilityHash      string
 	AgentTicketHash     string
 	CompletedTicketHash string
@@ -115,6 +125,7 @@ type mcpTransfer struct {
 	TempPath            string
 	CreatedAt           time.Time
 	ActivatedAt         time.Time
+	AgentActivated      bool
 	LastActivity        time.Time
 	ActivateExpiresAt   time.Time
 	LeaseExpiresAt      time.Time
@@ -142,6 +153,7 @@ var (
 	mcpTransferRootFunc            = defaultMCPTransferRoot
 	mcpTransferNowFunc             = func() time.Time { return time.Now().UTC() }
 	mcpTransferMaxCap              = mcpTransferMaxReservedBytes
+	removeTransferFileFn           = os.Remove
 	beforeUploadTransferRegisterFn func(opID string)
 	beforeUploadCompleteCommitFn   func(transferID string)
 )
@@ -165,10 +177,22 @@ func waitTransferPublication(leaseID, opID string) (*mcpTransfer, error, bool) {
 	if opID == "" {
 		return nil, nil, false
 	}
+	if existing := findTransferByOperationID(leaseID, opID); existing != nil {
+		return existing, nil, true
+	}
+	if op, err := loadOperation(leaseID, opID); err == nil && op.FinishedAt != nil {
+		return nil, finishedOperationError(op), true
+	}
+	opWaitCh := waitOperation(opID)
 	opTransferPubMu.Lock()
 	if existing := findTransferByOperationID(leaseID, opID); existing != nil {
 		opTransferPubMu.Unlock()
 		return existing, nil, true
+	}
+	if op, err := loadOperation(leaseID, opID); err == nil && op.FinishedAt != nil {
+		opTransferPubMu.Unlock()
+		clearOperationWaiter(opID, opWaitCh)
+		return nil, finishedOperationError(op), true
 	}
 	pub := opTransferPubs[opID]
 	if pub == nil {
@@ -182,6 +206,19 @@ func waitTransferPublication(leaseID, opID string) (*mcpTransfer, error, bool) {
 	select {
 	case <-pub.done:
 		return pub.tr, pub.err, true
+	case <-opWaitCh:
+		opTransferPubMu.Lock()
+		if opTransferPubs[opID] == pub {
+			delete(opTransferPubs, opID)
+		}
+		opTransferPubMu.Unlock()
+		if existing := findTransferByOperationID(leaseID, opID); existing != nil {
+			return existing, nil, true
+		}
+		if op, err := loadOperation(leaseID, opID); err == nil && op.FinishedAt != nil {
+			return nil, finishedOperationError(op), true
+		}
+		return nil, nil, false
 	case <-timer.C:
 		opTransferPubMu.Lock()
 		if opTransferPubs[opID] == pub {
@@ -425,10 +462,12 @@ func fileUploadPrepareTool(c *gin.Context, lease models.MCPLease, args map[strin
 		publishTransferResult(op.ID, publishedTr, publishErr)
 	}()
 
-	if err := checkTransferQuotas(lease.ID, size); err != nil {
-		publishErr = err
-		failOperation(op.ID, err.Error())
-		return nil, err
+	if idem != "" {
+		if err := checkTransferQuotas(lease.ID, size); err != nil {
+			publishErr = err
+			failOperation(op.ID, err.Error())
+			return nil, err
+		}
 	}
 
 	transferID, err := newID("tr_")
@@ -636,11 +675,12 @@ func fileDownloadPrepareTool(c *gin.Context, lease models.MCPLease, args map[str
 		OperationDeadline:      activateExp,
 		ExecutionLeaseDeadline: minTime(activateExp, lease.ExpiresAt, now.Add(executionLeaseWindow)),
 	}
-	// Acquire tr.ioMu only INSIDE GuardRemoteDelivery (remoteDeliveryMu -> tr.ioMu -> tr.mu)
-	// so dispatch cannot deadlock with DrainRemoteDelivery / remotectl.RevokeAll.
+	// Acquire tr.dispatchMu only INSIDE GuardRemoteDelivery
+	// (remoteDeliveryMu -> tr.dispatchMu -> tr.mu) so dispatch cannot deadlock
+	// with DrainRemoteDelivery / remotectl.RevokeAll or slow chunk I/O.
 	dispatched := dispatchMCPTransferFn(node.UUID, params, func(enqueue func() bool) bool {
-		tr.ioMu.Lock()
-		defer tr.ioMu.Unlock()
+		tr.dispatchMu.Lock()
+		defer tr.dispatchMu.Unlock()
 		tr.mu.Lock()
 		ok := !tr.CleanupPending && !transferStateIsTerminal(tr.State) && tr.State == transferStateCollecting
 		tr.mu.Unlock()
@@ -771,40 +811,61 @@ func (tr *mcpTransfer) statusPayload() gin.H {
 	return out
 }
 
-func (tr *mcpTransfer) effectiveExpiryLocked() time.Time {
-	if tr.ActivatedAt.IsZero() {
-		return minTime(tr.LeaseExpiresAt, tr.ActivateExpiresAt)
+func (tr *mcpTransfer) isAgentActivated() bool {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if tr.AgentActivated {
+		return true
 	}
-	return minTime(tr.LeaseExpiresAt, tr.LastActivity.Add(mcpTransferIdleTTL))
+	if tr.State == transferStateDelivering || tr.State == transferStateReady {
+		return true
+	}
+	if tr.Direction == transferDirDownload && tr.TransferredBytes > 0 {
+		return true
+	}
+	return false
+}
+
+func (tr *mcpTransfer) effectiveExpiryLocked() time.Time {
+	absLimit := tr.LeaseExpiresAt
+	if !tr.CreatedAt.IsZero() {
+		absLimit = minTime(absLimit, tr.CreatedAt.Add(mcpTransferMaxLifetime))
+	}
+	if tr.ClientServed && !tr.ServedAt.IsZero() {
+		// Once a download has been fully served, enforce a short non-sliding
+		// grace window so completed downloads cannot pin global storage quota
+		// or keep url_token links alive indefinitely.
+		return minTime(absLimit, tr.ServedAt.Add(mcpTransferServedGraceTTL))
+	}
+	if tr.ActivatedAt.IsZero() {
+		return minTime(absLimit, tr.ActivateExpiresAt)
+	}
+	return minTime(absLimit, tr.LastActivity.Add(mcpTransferIdleTTL))
 }
 
 func (tr *mcpTransfer) recordServedRangeLocked(start, end, size int64) {
-	tr.ServedIntervals, tr.ServedOverflow, tr.ClientServed = noteCoveredRange(tr.ServedIntervals, tr.ServedOverflow, tr.ClientServed, start, end, size)
-}
-
-func (tr *mcpTransfer) recordAgentRangeLocked(start, end, size int64) {
-	tr.AgentIntervals, tr.AgentOverflow, tr.AgentServed = noteCoveredRange(tr.AgentIntervals, tr.AgentOverflow, tr.AgentServed, start, end, size)
-}
-
-func noteCoveredRange(intervals []byteInterval, overflow, covered bool, start, end, size int64) ([]byteInterval, bool, bool) {
 	if size == 0 || (start == 0 && end >= size) {
-		return nil, false, true
+		if !tr.ClientServed {
+			tr.ClientServed = true
+			tr.ServedAt = mcpTransferNowFunc()
+		}
+		return
 	}
-	if covered || overflow || start < 0 || end <= start {
-		return intervals, overflow, covered
+	if tr.ClientServed || tr.ServedOverflow || start < 0 || end <= start {
+		return
 	}
 	if end > size {
 		end = size
 	}
-	intervals = append(intervals, byteInterval{Start: start, End: end})
-	sort.Slice(intervals, func(i, j int) bool {
-		if intervals[i].Start == intervals[j].Start {
-			return intervals[i].End < intervals[j].End
+	tr.ServedIntervals = append(tr.ServedIntervals, byteInterval{Start: start, End: end})
+	sort.Slice(tr.ServedIntervals, func(i, j int) bool {
+		if tr.ServedIntervals[i].Start == tr.ServedIntervals[j].Start {
+			return tr.ServedIntervals[i].End < tr.ServedIntervals[j].End
 		}
-		return intervals[i].Start < intervals[j].Start
+		return tr.ServedIntervals[i].Start < tr.ServedIntervals[j].Start
 	})
-	merged := intervals[:0]
-	for _, iv := range intervals {
+	merged := tr.ServedIntervals[:0]
+	for _, iv := range tr.ServedIntervals {
 		if len(merged) == 0 || iv.Start > merged[len(merged)-1].End {
 			merged = append(merged, iv)
 			continue
@@ -813,13 +874,17 @@ func noteCoveredRange(intervals []byteInterval, overflow, covered bool, start, e
 			merged[len(merged)-1].End = iv.End
 		}
 	}
-	if len(merged) == 1 && merged[0].Start == 0 && merged[0].End >= size {
-		return nil, false, true
+	tr.ServedIntervals = merged
+	if len(tr.ServedIntervals) == 1 && tr.ServedIntervals[0].Start == 0 && tr.ServedIntervals[0].End >= size {
+		tr.ClientServed = true
+		tr.ServedAt = mcpTransferNowFunc()
+		tr.ServedIntervals = nil
+		return
 	}
-	if len(merged) > mcpTransferMaxServedIntervals {
-		return nil, true, false
+	if len(tr.ServedIntervals) > mcpTransferMaxServedIntervals {
+		tr.ServedOverflow = true
+		tr.ServedIntervals = nil
 	}
-	return merged, false, covered
 }
 
 func (tr *mcpTransfer) auditSummaryLocked() string {
@@ -876,11 +941,8 @@ func (tr *mcpTransfer) endIO() {
 		releaseQuota = true
 	}
 	tr.mu.Unlock()
-	if removePath != "" {
-		_ = os.Remove(removePath)
-	}
 	if releaseQuota {
-		releaseTransferReservation(tr)
+		finishTransferFileCleanup(tr, removePath, true)
 	}
 }
 
@@ -903,62 +965,241 @@ func effectiveTransferStorageCap(root string) int64 {
 
 // Completed downloads stay available for Range retries. Their files still
 // count against the disk quota until cleanup.
+func (tr *mcpTransfer) isDownloadReady() bool {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	return tr.Direction == transferDirDownload && tr.State == transferStateReady
+}
+
 func (tr *mcpTransfer) occupiesTransferSlot() bool {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
 	return !transferStateIsTerminal(tr.State) && !tr.ClientServed
 }
 
-func checkTransferQuotas(leaseID string, reserveBytes int64) error {
-	root := mcpTransferRootFunc()
-	if err := os.MkdirAll(root, 0o700); err != nil {
-		return errTool("failed to initialize temporary transfer storage")
-	}
-	capBytes := effectiveTransferStorageCap(root)
+type evictedServedTransfer struct {
+	tr       *mcpTransfer
+	tempPath string
+	cancelFn context.CancelFunc
+}
 
-	mcpTransfersMu.Lock()
-	defer mcpTransfersMu.Unlock()
-
-	leaseActive := 0
-	for _, tr := range mcpTransfers {
-		if tr.LeaseID != leaseID {
-			continue
+// finishTransferFileCleanup removes tempPath (if non-empty) and releases the
+// transfer's quota reservation only once the file is gone. On a transient
+// removal error (such as a Windows sharing violation / AV lock), it restores
+// tr.TempPath and clears tr.CleanupPending so pruneExpiredTransfers retries
+// removal before releasing quota or deleting tr from mcpTransfers.
+func finishTransferFileCleanup(tr *mcpTransfer, tempPath string, releaseQuota bool) bool {
+	if tempPath != "" {
+		if err := removeTransferFileFn(tempPath); err != nil && !os.IsNotExist(err) {
+			tr.mu.Lock()
+			if tr.TempPath == "" {
+				tr.TempPath = tempPath
+			}
+			tr.CleanupPending = false
+			tr.mu.Unlock()
+			return false
 		}
-		if tr.occupiesTransferSlot() {
+	}
+	if releaseQuota {
+		releaseTransferReservation(tr)
+	}
+	tr.mu.Lock()
+	tr.CleanupPending = false
+	tr.mu.Unlock()
+	return true
+}
+
+func retryTerminalTransferCleanup(tr *mcpTransfer) bool {
+	var removePath string
+	var needsCleanup bool
+	tr.mu.Lock()
+	if transferStateIsTerminal(tr.State) && tr.ActiveIO == 0 && !tr.CleanupPending && (tr.TempPath != "" || tr.ReservedBytes > 0) {
+		needsCleanup = true
+		tr.CleanupPending = true
+		if tr.TempPath != "" {
+			removePath = tr.TempPath
+			tr.TempPath = ""
+		}
+	}
+	tr.mu.Unlock()
+	if !needsCleanup {
+		return true
+	}
+	return finishTransferFileCleanup(tr, removePath, true)
+}
+
+func cleanupEvictedServedTransfers(evicted []evictedServedTransfer) {
+	for _, item := range evicted {
+		if item.cancelFn != nil {
+			item.cancelFn()
+		}
+		finishTransferFileCleanup(item.tr, item.tempPath, true)
+	}
+}
+
+func checkTransferQuotasLocked(leaseID string, reserveBytes, capBytes int64, allowEvict bool) ([]evictedServedTransfer, error) {
+	leaseActive := 0
+	for _, existing := range mcpTransfers {
+		if existing.LeaseID == leaseID && existing.occupiesTransferSlot() {
 			leaseActive++
 		}
 	}
 	if leaseActive >= mcpTransferMaxPerLease {
-		return errTool("too many concurrent file transfers for this authorization")
+		return nil, errTool("too many concurrent file transfers for this authorization")
 	}
-	if reserveBytes > 0 && reserveBytes > capBytes-mcpTransferTotal {
-		return errTool("temporary file transfer storage quota exceeded")
+	var evicted []evictedServedTransfer
+	if allowEvict {
+		evicted = collectExcessServedTransfersLocked(leaseID)
 	}
-	return nil
+	var reclaimed int64
+	for _, item := range evicted {
+		if item.tempPath == "" {
+			item.tr.mu.Lock()
+			reclaimed += item.tr.ReservedBytes
+			item.tr.mu.Unlock()
+		}
+	}
+	effectiveTotal := mcpTransferTotal - reclaimed
+	if effectiveTotal < 0 {
+		effectiveTotal = 0
+	}
+	if reserveBytes > 0 && reserveBytes > capBytes-effectiveTotal {
+		return evicted, errTool("temporary file transfer storage quota exceeded")
+	}
+	return evicted, nil
+}
+
+const maxTransferQuotaEvictionPasses = 8
+
+func acquireTransferQuota(leaseID string, reserveBytes int64, register *mcpTransfer) error {
+	root := mcpTransferRootFunc()
+	if register == nil {
+		if err := os.MkdirAll(root, 0o700); err != nil {
+			return errTool("failed to initialize temporary transfer storage")
+		}
+	}
+	for attempt := 0; attempt <= maxTransferQuotaEvictionPasses; attempt++ {
+		capBytes := effectiveTransferStorageCap(root)
+		allowEvict := attempt < maxTransferQuotaEvictionPasses
+
+		mcpTransfersMu.Lock()
+		evicted, err := checkTransferQuotasLocked(leaseID, reserveBytes, capBytes, allowEvict)
+		if err == nil {
+			if register == nil {
+				mcpTransfersMu.Unlock()
+				if len(evicted) > 0 {
+					cleanupEvictedServedTransfers(evicted)
+				}
+				return nil
+			}
+			if reserveBytes <= 0 || reserveBytes <= capBytes-mcpTransferTotal {
+				mcpTransferTotal += register.ReservedBytes
+				mcpTransfers[register.ID] = register
+				evictOldTerminalTransfersLocked()
+				mcpTransfersMu.Unlock()
+				if len(evicted) > 0 {
+					cleanupEvictedServedTransfers(evicted)
+				}
+				return nil
+			}
+		}
+		mcpTransfersMu.Unlock()
+
+		if len(evicted) == 0 {
+			if err != nil {
+				return err
+			}
+			return errTool("temporary file transfer storage quota exceeded")
+		}
+		cleanupEvictedServedTransfers(evicted)
+	}
+	return errTool("temporary file transfer storage quota exceeded")
+}
+
+func checkTransferQuotas(leaseID string, reserveBytes int64) error {
+	return acquireTransferQuota(leaseID, reserveBytes, nil)
 }
 
 func registerTransfer(tr *mcpTransfer) error {
-	root := mcpTransferRootFunc()
-	capBytes := effectiveTransferStorageCap(root)
+	return acquireTransferQuota(tr.LeaseID, tr.ReservedBytes, tr)
+}
 
-	mcpTransfersMu.Lock()
-	defer mcpTransfersMu.Unlock()
+const mcpTransferMaxServedPerLease = 8
 
-	leaseActive := 0
-	for _, existing := range mcpTransfers {
-		if existing.LeaseID == tr.LeaseID && existing.occupiesTransferSlot() {
-			leaseActive++
+func collectExcessServedTransfersLocked(leaseID string) []evictedServedTransfer {
+	type servedEntry struct {
+		tr           *mcpTransfer
+		lastActivity time.Time
+	}
+	var served []servedEntry
+	for _, item := range mcpTransfers {
+		if item.LeaseID != leaseID {
+			continue
+		}
+		item.mu.Lock()
+		eligible := !transferStateIsTerminal(item.State) && item.ClientServed && item.ActiveIO == 0
+		last := item.LastActivity
+		item.mu.Unlock()
+		if eligible {
+			served = append(served, servedEntry{tr: item, lastActivity: last})
 		}
 	}
-	if leaseActive >= mcpTransferMaxPerLease {
-		return errTool("too many concurrent file transfers for this authorization")
+	if len(served) <= mcpTransferMaxServedPerLease {
+		return nil
 	}
-	if tr.ReservedBytes > 0 && tr.ReservedBytes > capBytes-mcpTransferTotal {
-		return errTool("temporary file transfer storage quota exceeded")
+	sort.Slice(served, func(i, j int) bool {
+		return served[i].lastActivity.Before(served[j].lastActivity)
+	})
+	excess := len(served) - mcpTransferMaxServedPerLease
+	now := mcpTransferNowFunc()
+	evicted := make([]evictedServedTransfer, 0, excess)
+	for i := 0; i < excess; i++ {
+		tr := served[i].tr
+		tr.mu.Lock()
+		if transferStateIsTerminal(tr.State) || tr.ActiveIO > 0 {
+			tr.mu.Unlock()
+			continue
+		}
+		tr.State = transferStateCompleted
+		tr.FinishedAt = now
+		tr.CapabilityHash = ""
+		tr.CleanupPending = true
+		cancelFn := tr.cancel
+		tempPath := tr.TempPath
+		tr.TempPath = ""
+		tr.mu.Unlock()
+		evicted = append(evicted, evictedServedTransfer{tr: tr, tempPath: tempPath, cancelFn: cancelFn})
 	}
-	mcpTransferTotal += tr.ReservedBytes
-	mcpTransfers[tr.ID] = tr
-	return nil
+	return evicted
+}
+
+func evictOldTerminalTransfersLocked() {
+	type terminalEntry struct {
+		id         string
+		finishedAt time.Time
+	}
+	var terminals []terminalEntry
+	for id, tr := range mcpTransfers {
+		tr.mu.Lock()
+		isTerm := transferStateIsTerminal(tr.State)
+		fin := tr.FinishedAt
+		activeIO := tr.ActiveIO
+		pendingCleanup := tr.CleanupPending || tr.TempPath != "" || tr.ReservedBytes > 0
+		tr.mu.Unlock()
+		if isTerm && activeIO == 0 && !pendingCleanup {
+			terminals = append(terminals, terminalEntry{id: id, finishedAt: fin})
+		}
+	}
+	if len(terminals) <= mcpTransferTerminalMemoryMax {
+		return
+	}
+	sort.Slice(terminals, func(i, j int) bool {
+		return terminals[i].finishedAt.Before(terminals[j].finishedAt)
+	})
+	excess := len(terminals) - mcpTransferTerminalMemoryMax
+	for i := 0; i < excess; i++ {
+		delete(mcpTransfers, terminals[i].id)
+	}
 }
 
 func reserveAdditionalTransferBytes(tr *mcpTransfer, totalSize int64) error {
@@ -1029,21 +1270,30 @@ func findTransferByOperationID(leaseID, opID string) *mcpTransfer {
 }
 
 func terminateTransfer(tr *mcpTransfer, finalState, errMsg, opState string) {
-	terminateTransferWithIO(tr, finalState, errMsg, opState, false, "")
+	terminateTransferWithDispatch(tr, finalState, errMsg, opState, false, "")
 }
 
-func terminateTransferLockedIO(tr *mcpTransfer, finalState, errMsg, opState string) {
-	terminateTransferWithIO(tr, finalState, errMsg, opState, true, "")
-}
-
-// terminateTransferWithIO atomically transitions tr to a terminal state,
+// terminateTransferWithDispatch atomically transitions tr to a terminal state,
 // immediately cancels active I/O contexts, serializes V2 event queue removal
-// with tr.ioMu (preventing dispatch-after-cancel races), and releases storage
-// reservation only once the temporary file has actually been removed.
-// It returns true iff this call won the terminal state transition.
-func terminateTransferWithIO(tr *mcpTransfer, finalState, errMsg, opState string, ioLocked bool, completedSHA string) bool {
+// with tr.dispatchMu (never blocking on tr.ioMu / stalled network reads), and
+// releases storage reservation only once the temporary file has actually been
+// removed. It returns true iff this call won the terminal state transition.
+func terminateTransferWithDispatch(tr *mcpTransfer, finalState, errMsg, opState string, dispatchLocked bool, completedSHA string) bool {
+	won, _, _ := terminateTransferInternal(tr, finalState, errMsg, opState, dispatchLocked, completedSHA, nil)
+	return won
+}
+
+// expireTransferIfDue atomically re-checks expiry under tr.mu and transitions
+// tr to transferStateCompleted (for an already-served ready download) or
+// transferStateExpired. It returns whether this call won the terminal
+// transition along with the live pre-terminal direction and state.
+func expireTransferIfDue(tr *mcpTransfer, now time.Time) (bool, string, string) {
+	return terminateTransferInternal(tr, "", "", "", false, "", &now)
+}
+
+func terminateTransferInternal(tr *mcpTransfer, finalState, errMsg, opState string, dispatchLocked bool, completedSHA string, expireNow *time.Time) (bool, string, string) {
 	if tr == nil {
-		return false
+		return false, "", ""
 	}
 	now := mcpTransferNowFunc()
 	var removePath string
@@ -1052,17 +1302,38 @@ func terminateTransferWithIO(tr *mcpTransfer, finalState, errMsg, opState string
 	var opID string
 	var agentUUID string
 	var exitCode int
+	var prevDirection string
+	var prevState string
 
 	tr.mu.Lock()
 	if tr.CleanupPending || transferStateIsTerminal(tr.State) {
 		tr.mu.Unlock()
-		return false
+		return false, "", ""
+	}
+	prevDirection = tr.Direction
+	prevState = tr.State
+	if expireNow != nil {
+		if tr.effectiveExpiryLocked().After(*expireNow) {
+			tr.mu.Unlock()
+			return false, "", ""
+		}
+		if tr.Direction == transferDirDownload && tr.State == transferStateReady && tr.ClientServed {
+			finalState = transferStateCompleted
+			errMsg = ""
+			opState = opSucceeded
+		} else {
+			finalState = transferStateExpired
+			errMsg = "transfer expired"
+			opState = opExpired
+		}
 	}
 	if finalState == transferStateCompleted {
 		if completedSHA != "" {
 			tr.ActualSHA256 = completedSHA
 		}
-		tr.CompletedTicketHash = tr.AgentTicketHash
+		if tr.AgentTicketHash != "" {
+			tr.CompletedTicketHash = tr.AgentTicketHash
+		}
 	} else {
 		tr.CompletedTicketHash = ""
 	}
@@ -1088,31 +1359,29 @@ func terminateTransferWithIO(tr *mcpTransfer, finalState, errMsg, opState string
 	}
 	tr.mu.Unlock()
 
-	// Cancel context first so any in-flight io.CopyBuffer inside ioMu unblocks immediately.
+	// Cancel context first so any in-flight chunk copy/hash unblocks promptly.
 	if cancel != nil {
 		cancel()
 	}
 
-	// Remove queued V2 transfer events serialized with ioMu so an in-flight
-	// dispatch cannot re-enqueue after removal.
-	if !ioLocked {
-		tr.ioMu.Lock()
+	// Remove queued V2 transfer events serialized with tr.dispatchMu so an
+	// in-flight dispatch cannot re-enqueue after removal, without ever waiting
+	// on tr.ioMu held across slow HTTP reads or large disk hashes.
+	if !dispatchLocked {
+		tr.dispatchMu.Lock()
 		agent_runtime.RemoveV2EventsByTaskID(agentUUID, opID)
-		tr.ioMu.Unlock()
+		tr.dispatchMu.Unlock()
 	} else {
 		agent_runtime.RemoveV2EventsByTaskID(agentUUID, opID)
 	}
 
-	if removePath != "" {
-		_ = os.Remove(removePath)
-	}
 	if releaseQuota {
-		releaseTransferReservation(tr)
+		finishTransferFileCleanup(tr, removePath, true)
 	}
 	if opID != "" {
 		updateTransferOperationTerminal(opID, opState, exitCode, summary, now)
 	}
-	return true
+	return true, prevDirection, prevState
 }
 
 func updateTransferOperationTerminal(opID, state string, exitCode int, summary string, now time.Time) {
@@ -1190,34 +1459,42 @@ func pruneExpiredTransfers(now time.Time) {
 		terminal := transferStateIsTerminal(tr.State)
 		finishedAt := tr.FinishedAt
 		expiry := tr.effectiveExpiryLocked()
-		readyServedDownload := tr.Direction == transferDirDownload && tr.State == transferStateReady && tr.ClientServed
 		tr.mu.Unlock()
 
 		if terminal {
-			if !finishedAt.IsZero() && now.Sub(finishedAt) > mcpTransferCompletedRetention {
+			cleaned := retryTerminalTransferCleanup(tr)
+			if cleaned && !finishedAt.IsZero() && now.Sub(finishedAt) > mcpTransferCompletedRetention {
 				dropIDs = append(dropIDs, tr.ID)
 			}
 			continue
 		}
 		if !expiry.After(now) {
-			agent_runtime.DispatchV2Event(tr.AgentUUID, v2.MethodAgentMCPCancel, v2.MCPCancelParams{
-				OperationID: tr.OperationID,
-				LeaseID:     tr.LeaseID,
-			})
-			if readyServedDownload {
-				terminateTransfer(tr, transferStateCompleted, "", opSucceeded)
-			} else {
-				terminateTransfer(tr, transferStateExpired, "transfer expired", opExpired)
+			won, prevDirection, prevState := expireTransferIfDue(tr, now)
+			if won &&
+				!(prevDirection == transferDirUpload && (prevState == transferStateAwaitingClient || prevState == transferStateUploading)) &&
+				!(prevDirection == transferDirDownload && prevState == transferStateReady) {
+				agent_runtime.DispatchV2Event(tr.AgentUUID, v2.MethodAgentMCPCancel, v2.MCPCancelParams{
+					OperationID: tr.OperationID,
+					LeaseID:     tr.LeaseID,
+				})
 			}
 		}
 	}
-	if len(dropIDs) > 0 {
-		mcpTransfersMu.Lock()
-		for _, id := range dropIDs {
+	mcpTransfersMu.Lock()
+	for _, id := range dropIDs {
+		tr := mcpTransfers[id]
+		if tr == nil {
+			continue
+		}
+		tr.mu.Lock()
+		canDrop := transferStateIsTerminal(tr.State) && tr.ActiveIO == 0 && !tr.CleanupPending && tr.TempPath == "" && tr.ReservedBytes == 0
+		tr.mu.Unlock()
+		if canDrop {
 			delete(mcpTransfers, id)
 		}
-		mcpTransfersMu.Unlock()
 	}
+	evictOldTerminalTransfersLocked()
+	mcpTransfersMu.Unlock()
 }
 
 // --- Client <-> Lite HTTP Data Plane ---
@@ -1266,9 +1543,18 @@ func authenticateClientTransfer(c *gin.Context, transferID string, allowQuery bo
 		return nil, false
 	}
 	if !expiry.After(now) {
-		terminateTransfer(tr, transferStateExpired, "transfer expired", opExpired)
-		c.JSON(http.StatusGone, gin.H{"error": "transfer expired"})
-		return nil, false
+		if won, _, _ := expireTransferIfDue(tr, now); won {
+			c.JSON(http.StatusGone, gin.H{"error": "transfer expired"})
+			return nil, false
+		}
+		tr.mu.Lock()
+		terminal = transferStateIsTerminal(tr.State) || tr.CleanupPending
+		expectedHash = tr.CapabilityHash
+		tr.mu.Unlock()
+		if terminal {
+			c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active"})
+			return nil, false
+		}
 	}
 	token := extractClientTransferToken(c, canQuery)
 	if token == "" || expectedHash == "" || subtle.ConstantTimeCompare([]byte(hashToken(token)), []byte(expectedHash)) != 1 {
@@ -1284,11 +1570,19 @@ func authenticateClientTransfer(c *gin.Context, transferID string, allowQuery bo
 	return tr, true
 }
 
-func handleClientTransferUploadChunk(c *gin.Context, transferID string) {
-	tr, ok := authenticateClientTransfer(c, transferID, false)
-	if !ok {
-		return
-	}
+type chunkReceiveSpec struct {
+	expectedDirection string
+	wrongDirMsg       string
+	stateAllowed      func(string) bool
+	wrongStateMsg     string
+	nextState         string
+	allowInitialSize  bool
+	isAgent           bool
+	mismatchTotalMsg  string
+	nonSeqMsg         string
+}
+
+func receiveTransferChunk(c *gin.Context, tr *mcpTransfer, spec chunkReceiveSpec) {
 	if !tr.beginIO() {
 		c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active"})
 		return
@@ -1313,12 +1607,12 @@ func handleClientTransferUploadChunk(c *gin.Context, transferID string) {
 	tempPath := tr.TempPath
 	tr.mu.Unlock()
 
-	if direction != transferDirUpload {
-		c.JSON(http.StatusMethodNotAllowed, gin.H{"error": "transfer is not an upload"})
+	if direction != spec.expectedDirection {
+		c.JSON(http.StatusMethodNotAllowed, gin.H{"error": spec.wrongDirMsg})
 		return
 	}
-	if state != transferStateAwaitingClient && state != transferStateUploading {
-		c.JSON(http.StatusConflict, gin.H{"error": "upload is not accepting chunks", "state": state})
+	if !spec.stateAllowed(state) {
+		c.JSON(http.StatusConflict, gin.H{"error": spec.wrongStateMsg, "state": state})
 		return
 	}
 	start, end, total, err := parseContentRange(c.GetHeader("Content-Range"))
@@ -1326,14 +1620,37 @@ func handleClientTransferUploadChunk(c *gin.Context, transferID string) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if total != declaredSize {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Content-Range total does not match declared file size"})
-		return
-	}
 	chunkLen := end - start + 1
 	if chunkLen <= 0 || chunkLen > mcpTransferChunkBytes {
 		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "chunk exceeds 5 MiB limit"})
 		return
+	}
+	if spec.allowInitialSize && declaredSize == 0 && !hasLast && currentOffset == 0 {
+		if err := reserveAdditionalTransferBytes(tr, total); err != nil {
+			status := http.StatusInsufficientStorage
+			if strings.Contains(err.Error(), "2 GiB") {
+				status = http.StatusRequestEntityTooLarge
+			} else if strings.Contains(err.Error(), "no longer active") {
+				status = http.StatusGone
+			}
+			c.JSON(status, gin.H{"error": err.Error()})
+			return
+		}
+		declaredSize = total
+	} else if total != declaredSize {
+		c.JSON(http.StatusBadRequest, gin.H{"error": spec.mismatchTotalMsg})
+		return
+	}
+	if spec.isAgent {
+		now := mcpTransferNowFunc()
+		tr.mu.Lock()
+		if !tr.CleanupPending && !transferStateIsTerminal(tr.State) {
+			tr.AgentActivated = true
+			if tr.ActivatedAt.IsZero() {
+				tr.ActivatedAt = now
+			}
+		}
+		tr.mu.Unlock()
 	}
 	if start != currentOffset {
 		if hasLast && start == lastStart && end+1 == currentOffset {
@@ -1358,6 +1675,12 @@ func handleClientTransferUploadChunk(c *gin.Context, transferID string) {
 				c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active"})
 				return
 			}
+			if spec.isAgent {
+				tr.AgentActivated = true
+			}
+			if tr.ActivatedAt.IsZero() {
+				tr.ActivatedAt = now
+			}
 			tr.LastActivity = now
 			curState := tr.State
 			tr.mu.Unlock()
@@ -1366,7 +1689,7 @@ func handleClientTransferUploadChunk(c *gin.Context, transferID string) {
 			return
 		}
 		c.Header("Upload-Offset", strconv.FormatInt(currentOffset, 10))
-		c.JSON(http.StatusConflict, gin.H{"error": "chunks must be uploaded sequentially", "upload_offset": currentOffset})
+		c.JSON(http.StatusConflict, gin.H{"error": spec.nonSeqMsg, "upload_offset": currentOffset})
 		return
 	}
 
@@ -1379,11 +1702,13 @@ func handleClientTransferUploadChunk(c *gin.Context, transferID string) {
 	now := mcpTransferNowFunc()
 	tr.mu.Lock()
 	if tr.CleanupPending || transferStateIsTerminal(tr.State) ||
-		(tr.State != transferStateAwaitingClient && tr.State != transferStateUploading) ||
-		tr.TransferredBytes != start {
+		!spec.stateAllowed(tr.State) || tr.TransferredBytes != start {
 		tr.mu.Unlock()
 		c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active"})
 		return
+	}
+	if spec.isAgent {
+		tr.AgentActivated = true
 	}
 	if tr.ActivatedAt.IsZero() {
 		tr.ActivatedAt = now
@@ -1392,14 +1717,30 @@ func handleClientTransferUploadChunk(c *gin.Context, transferID string) {
 	tr.LastChunkStart = start
 	tr.HasLastChunk = true
 	tr.TransferredBytes = nextOffset
-	tr.State = transferStateUploading
+	tr.State = spec.nextState
 	tr.mu.Unlock()
 
 	c.Header("Upload-Offset", strconv.FormatInt(nextOffset, 10))
 	c.JSON(http.StatusOK, gin.H{
 		"transfer_id":   tr.ID,
 		"upload_offset": nextOffset,
-		"state":         transferStateUploading,
+		"state":         spec.nextState,
+	})
+}
+
+func handleClientTransferUploadChunk(c *gin.Context, transferID string) {
+	tr, ok := authenticateClientTransfer(c, transferID, false)
+	if !ok {
+		return
+	}
+	receiveTransferChunk(c, tr, chunkReceiveSpec{
+		expectedDirection: transferDirUpload,
+		wrongDirMsg:       "transfer is not an upload",
+		stateAllowed:      func(s string) bool { return s == transferStateAwaitingClient || s == transferStateUploading },
+		wrongStateMsg:     "upload is not accepting chunks",
+		nextState:         transferStateUploading,
+		mismatchTotalMsg:  "Content-Range total does not match declared file size",
+		nonSeqMsg:         "chunks must be uploaded sequentially",
 	})
 }
 
@@ -1415,8 +1756,10 @@ func handleClientTransferUploadComplete(c *gin.Context, transferID string) {
 	defer tr.endIO()
 
 	// Phase 1 (under tr.ioMu): validate state, size, and optional SHA-256 digest.
-	// Release tr.ioMu BEFORE calling loadLiveLease or GuardRemoteDelivery to obey
-	// remoteDeliveryMu -> tr.ioMu -> tr.mu and prevent self-deadlock on synchronous revoke.
+	// Release tr.ioMu BEFORE calling loadLiveLease or GuardRemoteDelivery so
+	// dispatch obeys remoteDeliveryMu -> tr.dispatchMu -> mcpTransfersMu -> tr.mu
+	// (and tr.ioMu -> tr.dispatchMu -> mcpTransfersMu -> tr.mu) without
+	// self-deadlock on synchronous revoke.
 	tr.ioMu.Lock()
 	tr.mu.Lock()
 	if tr.CleanupPending || transferStateIsTerminal(tr.State) {
@@ -1465,117 +1808,173 @@ func handleClientTransferUploadComplete(c *gin.Context, transferID string) {
 	}
 	var actualSHA string
 	if expectedSHA != "" {
-		sum, err := hashFileSHA256(tempPath)
-		if err != nil {
-			terminateTransferLockedIO(tr, transferStateFailed, "failed to verify upload digest", opFailed)
-			tr.ioMu.Unlock()
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to verify upload digest"})
-			return
+		tr.mu.Lock()
+		cachedSHA := tr.ActualSHA256
+		tr.mu.Unlock()
+		if cachedSHA != "" && strings.EqualFold(cachedSHA, expectedSHA) {
+			actualSHA = cachedSHA
+		} else {
+			sum, err := hashFileSHA256(tr.ctx, tempPath)
+			if err != nil {
+				if errors.Is(err, context.Canceled) {
+					tr.ioMu.Unlock()
+					c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active"})
+					return
+				}
+				terminateTransfer(tr, transferStateFailed, "failed to verify upload digest", opFailed)
+				tr.ioMu.Unlock()
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to verify upload digest"})
+				return
+			}
+			if !strings.EqualFold(sum, expectedSHA) {
+				terminateTransfer(tr, transferStateFailed, "sha256 mismatch", opFailed)
+				tr.ioMu.Unlock()
+				c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "uploaded file sha256 mismatch"})
+				return
+			}
+			actualSHA = sum
+			tr.mu.Lock()
+			if !tr.CleanupPending && !transferStateIsTerminal(tr.State) {
+				tr.ActualSHA256 = sum
+			}
+			tr.mu.Unlock()
 		}
-		if !strings.EqualFold(sum, expectedSHA) {
-			terminateTransferLockedIO(tr, transferStateFailed, "sha256 mismatch", opFailed)
-			tr.ioMu.Unlock()
-			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "uploaded file sha256 mismatch"})
-			return
-		}
-		actualSHA = sum
 	}
 	tr.ioMu.Unlock()
 
 	// Phase 2 (no tr.ioMu held): re-validate live lease and dispatch inside
-	// GuardRemoteDelivery (remoteDeliveryMu -> tr.ioMu -> tr.mu).
-	now := mcpTransferNowFunc()
-	lease, err := loadLiveLease(leaseID, now)
-	if err != nil || !leaseContainsNode(lease, agentUUID) {
-		if !tr.isTerminal() {
-			terminateTransfer(tr, transferStateRevoked, "authorization is no longer active", opCancelled)
+	// GuardRemoteDelivery (remoteDeliveryMu -> tr.dispatchMu -> tr.mu).
+	for attempt := 0; attempt < 2; attempt++ {
+		now := mcpTransferNowFunc()
+		lease, err := loadLiveLease(leaseID, now)
+		if err != nil || !leaseContainsNode(lease, agentUUID) {
+			if !tr.isTerminal() {
+				terminateTransfer(tr, transferStateRevoked, "authorization is no longer active", opCancelled)
+			}
+			c.JSON(http.StatusForbidden, gin.H{"error": ErrLeaseInactive.Error()})
+			return
 		}
-		c.JSON(http.StatusForbidden, gin.H{"error": ErrLeaseInactive.Error()})
-		return
-	}
-	agentTicket, agentTicketHash, err := newOpaqueToken(tokenPrefixAgentTransfer)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to issue agent transfer ticket"})
-		return
-	}
+		agentTicket, agentTicketHash, err := newOpaqueToken(tokenPrefixAgentTransfer)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to issue agent transfer ticket"})
+			return
+		}
 
-	agentDeadline := minTime(lease.ExpiresAt, now.Add(mcpTransferActivateTTL))
-	params := v2.MCPTransferParams{
-		TaskID:                 opID,
-		TransferID:             tr.ID,
-		LeaseID:                lease.ID,
-		OperationID:            opID,
-		Direction:              transferDirUpload,
-		Path:                   remotePath,
-		Size:                   declaredSize,
-		Overwrite:              overwrite,
-		ExpectedSHA256:         expectedSHA,
-		ChunkBytes:             mcpTransferChunkBytes,
-		AgentTicket:            agentTicket,
-		ExpiresAt:              lease.ExpiresAt,
-		OperationDeadline:      agentDeadline,
-		ExecutionLeaseDeadline: minTime(agentDeadline, lease.ExpiresAt, now.Add(executionLeaseWindow)),
-	}
+		agentDeadline := minTime(lease.ExpiresAt, now.Add(mcpTransferActivateTTL))
+		params := v2.MCPTransferParams{
+			TaskID:                 opID,
+			TransferID:             tr.ID,
+			LeaseID:                lease.ID,
+			OperationID:            opID,
+			Direction:              transferDirUpload,
+			Path:                   remotePath,
+			Size:                   declaredSize,
+			Overwrite:              overwrite,
+			ExpectedSHA256:         expectedSHA,
+			ChunkBytes:             mcpTransferChunkBytes,
+			AgentTicket:            agentTicket,
+			ExpiresAt:              lease.ExpiresAt,
+			OperationDeadline:      agentDeadline,
+			ExecutionLeaseDeadline: minTime(agentDeadline, lease.ExpiresAt, now.Add(executionLeaseWindow)),
+		}
 
-	var alreadySubmitted bool
-	dispatched := dispatchMCPTransferFn(agentUUID, params, func(enqueue func() bool) bool {
-		tr.ioMu.Lock()
-		defer tr.ioMu.Unlock()
-		tr.mu.Lock()
-		if tr.CleanupPending || transferStateIsTerminal(tr.State) {
+		var alreadySubmitted bool
+		var expired bool
+		var expiredAt time.Time
+		dispatched := dispatchMCPTransferFn(agentUUID, params, func(enqueue func() bool) bool {
+			tr.dispatchMu.Lock()
+			defer tr.dispatchMu.Unlock()
+			tr.mu.Lock()
+			if tr.CleanupPending || transferStateIsTerminal(tr.State) {
+				tr.mu.Unlock()
+				return false
+			}
+			if tr.State == transferStateAwaitingAgent || tr.State == transferStateDelivering {
+				alreadySubmitted = true
+				tr.mu.Unlock()
+				return false
+			}
+			if (tr.State != transferStateAwaitingClient && tr.State != transferStateUploading) ||
+				tr.TransferredBytes != tr.DeclaredSize {
+				tr.mu.Unlock()
+				return false
+			}
+			commitNow := mcpTransferNowFunc()
+			checkNow := commitNow
+			if now.After(checkNow) {
+				checkNow = now
+			}
+			if !tr.effectiveExpiryLocked().After(checkNow) {
+				expired = true
+				expiredAt = checkNow
+				tr.mu.Unlock()
+				return false
+			}
+			if tr.ActivatedAt.IsZero() {
+				tr.ActivatedAt = commitNow
+			}
+			tr.LastActivity = commitNow
+			tr.ActualSHA256 = actualSHA
+			tr.AgentTicketHash = agentTicketHash
+			tr.State = transferStateAwaitingAgent
 			tr.mu.Unlock()
-			return false
-		}
-		if tr.State == transferStateAwaitingAgent || tr.State == transferStateDelivering {
-			alreadySubmitted = true
-			tr.mu.Unlock()
-			return false
-		}
-		if (tr.State != transferStateAwaitingClient && tr.State != transferStateUploading) ||
-			tr.TransferredBytes != tr.DeclaredSize {
-			tr.mu.Unlock()
-			return false
-		}
-		if tr.ActivatedAt.IsZero() {
-			tr.ActivatedAt = now
-		}
-		tr.LastActivity = now
-		tr.ActualSHA256 = actualSHA
-		tr.AgentTicketHash = agentTicketHash
-		tr.State = transferStateAwaitingAgent
-		tr.mu.Unlock()
 
-		if !enqueue() {
-			terminateTransferLockedIO(tr, transferStateFailed, "the transfer request could not be delivered", opExpired)
-			return false
+			if !enqueue() {
+				terminateTransferWithDispatch(tr, transferStateFailed, "the transfer request could not be delivered", opExpired, true, "")
+				return false
+			}
+			return true
+		})
+		if alreadySubmitted {
+			c.JSON(http.StatusAccepted, tr.statusPayload())
+			return
 		}
-		return true
-	})
-	if alreadySubmitted {
+		if expired {
+			if won, _, _ := expireTransferIfDue(tr, expiredAt); won {
+				c.JSON(http.StatusGone, gin.H{"error": "transfer expired"})
+				return
+			}
+			tr.mu.Lock()
+			curState := tr.State
+			cleanupPending := tr.CleanupPending
+			tr.mu.Unlock()
+			if curState == transferStateAwaitingAgent || curState == transferStateDelivering {
+				c.JSON(http.StatusAccepted, tr.statusPayload())
+				return
+			}
+			if transferStateIsTerminal(curState) || cleanupPending {
+				c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active", "state": curState})
+				return
+			}
+			if attempt == 0 {
+				continue
+			}
+			c.JSON(http.StatusConflict, gin.H{"error": "transfer state changed concurrently", "state": curState})
+			return
+		}
+		if !dispatched {
+			tr.mu.Lock()
+			curState := tr.State
+			tr.mu.Unlock()
+			switch curState {
+			case transferStateRevoked:
+				c.JSON(http.StatusForbidden, gin.H{"error": ErrLeaseInactive.Error()})
+				return
+			case transferStateCancelled, transferStateExpired, transferStateCompleted:
+				c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active", "state": curState})
+				return
+			case transferStateFailed:
+				c.JSON(http.StatusBadGateway, gin.H{"error": "the transfer request could not be delivered"})
+				return
+			default:
+				terminateTransfer(tr, transferStateFailed, "the transfer request could not be delivered", opExpired)
+				c.JSON(http.StatusBadGateway, gin.H{"error": "the transfer request could not be delivered"})
+				return
+			}
+		}
 		c.JSON(http.StatusAccepted, tr.statusPayload())
 		return
 	}
-	if !dispatched {
-		tr.mu.Lock()
-		curState := tr.State
-		tr.mu.Unlock()
-		switch curState {
-		case transferStateRevoked:
-			c.JSON(http.StatusForbidden, gin.H{"error": ErrLeaseInactive.Error()})
-			return
-		case transferStateCancelled, transferStateExpired, transferStateCompleted:
-			c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active", "state": curState})
-			return
-		case transferStateFailed:
-			c.JSON(http.StatusBadGateway, gin.H{"error": "the transfer request could not be delivered"})
-			return
-		default:
-			terminateTransfer(tr, transferStateFailed, "the transfer request could not be delivered", opExpired)
-			c.JSON(http.StatusBadGateway, gin.H{"error": "the transfer request could not be delivered"})
-			return
-		}
-	}
-	c.JSON(http.StatusAccepted, tr.statusPayload())
 }
 
 func handleClientTransferDownload(c *gin.Context, transferID string) {
@@ -1666,16 +2065,21 @@ func handleClientTransferDownload(c *gin.Context, transferID string) {
 	}
 
 	reader := &contextReader{ctx: tr.ctx, req: c.Request.Context(), r: io.NewSectionReader(file, start, length)}
-	dst := &downloadProgressWriter{Writer: c.Writer, transfer: tr, lastUpdate: now}
+	rc := http.NewResponseController(c.Writer)
+	_ = rc.SetWriteDeadline(time.Now().Add(mcpTransferChunkWriteTimeout))
+	defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
+	dst := &downloadProgressWriter{Writer: c.Writer, rc: rc, transfer: tr, lastUpdate: now}
 	written, copyErr := io.CopyBuffer(dst, reader, make([]byte, mcpTransferCopyBufBytes))
 	if copyErr == nil && written == length {
 		tr.finishDownloadRange(start, start+written, size)
 	}
 }
 
-// A single GET can outlast the idle timeout. Only successful writes extend it.
+// A single GET can outlast the idle timeout. Only successful writes extend it,
+// and never after ClientServed is already true.
 type downloadProgressWriter struct {
 	io.Writer
+	rc         *http.ResponseController
 	transfer   *mcpTransfer
 	lastUpdate time.Time
 }
@@ -1686,9 +2090,12 @@ func (w *downloadProgressWriter) Write(p []byte) (int, error) {
 		now := mcpTransferNowFunc()
 		if now.Sub(w.lastUpdate) >= 5*time.Second {
 			w.lastUpdate = now
+			if w.rc != nil {
+				_ = w.rc.SetWriteDeadline(time.Now().Add(mcpTransferChunkWriteTimeout))
+			}
 			tr := w.transfer
 			tr.mu.Lock()
-			if tr.State == transferStateReady && now.After(tr.LastActivity) {
+			if tr.State == transferStateReady && !tr.ClientServed && now.After(tr.LastActivity) {
 				tr.LastActivity = now
 			}
 			tr.mu.Unlock()
@@ -1764,6 +2171,7 @@ func authenticateAgentTransferWithReplay(c *gin.Context, allowCompleteReplay boo
 	completedTicketHash := tr.CompletedTicketHash
 	expectedAgentUUID := tr.AgentUUID
 	leaseID := tr.LeaseID
+	opID := tr.OperationID
 	tr.mu.Unlock()
 
 	ticket := strings.TrimSpace(c.GetHeader("X-Lite-Transfer-Ticket"))
@@ -1778,9 +2186,22 @@ func authenticateAgentTransferWithReplay(c *gin.Context, allowCompleteReplay boo
 		}
 		if curState == transferStateReady {
 			if !expiry.After(now) {
-				terminateTransfer(tr, transferStateExpired, "transfer expired", opExpired)
-				c.JSON(http.StatusGone, gin.H{"error": "transfer expired", "state": transferStateExpired})
-				return nil, false, false
+				won, _, _ := expireTransferIfDue(tr, now)
+				tr.mu.Lock()
+				curState = tr.State
+				cleanupPending := tr.CleanupPending
+				tr.mu.Unlock()
+				if curState == transferStateCompleted {
+					return tr, true, true
+				}
+				if won || curState == transferStateExpired {
+					c.JSON(http.StatusGone, gin.H{"error": "transfer expired", "state": curState})
+					return nil, false, false
+				}
+				if transferStateIsTerminal(curState) || cleanupPending {
+					c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active", "state": curState})
+					return nil, false, false
+				}
 			}
 			lease, err := loadLiveLease(leaseID, now)
 			if err != nil || !leaseContainsNode(lease, clientUUID) {
@@ -1797,9 +2218,49 @@ func authenticateAgentTransferWithReplay(c *gin.Context, allowCompleteReplay boo
 		return nil, false, false
 	}
 	if !expiry.After(now) {
-		terminateTransfer(tr, transferStateExpired, "transfer expired", opExpired)
-		c.JSON(http.StatusGone, gin.H{"error": "transfer expired", "state": transferStateExpired})
-		return nil, false, false
+		won, _, _ := expireTransferIfDue(tr, now)
+		tr.mu.Lock()
+		curState = tr.State
+		cleanupPending := tr.CleanupPending
+		expectedTicketHash = tr.AgentTicketHash
+		completedTicketHash = tr.CompletedTicketHash
+		tr.mu.Unlock()
+		if allowCompleteReplay && isAgentCompleteReplayState(direction, curState) && completedTicketHash != "" {
+			if expectedAgentUUID != clientUUID {
+				c.JSON(http.StatusForbidden, gin.H{"error": "transfer does not belong to this agent"})
+				return nil, false, false
+			}
+			if ticket == "" || subtle.ConstantTimeCompare([]byte(hashToken(ticket)), []byte(completedTicketHash)) != 1 {
+				c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid agent transfer ticket"})
+				return nil, false, false
+			}
+			if curState == transferStateCompleted {
+				return tr, true, true
+			}
+			lease, err := loadLiveLease(leaseID, now)
+			if err != nil || !leaseContainsNode(lease, clientUUID) {
+				terminateTransfer(tr, transferStateRevoked, "authorization is no longer active", opCancelled)
+				c.JSON(http.StatusForbidden, gin.H{"error": ErrLeaseInactive.Error()})
+				return nil, false, false
+			}
+			return tr, true, true
+		}
+		if won {
+			if curState == transferStateCompleted {
+				c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active", "state": transferStateCompleted})
+				return nil, false, false
+			}
+			c.JSON(http.StatusGone, gin.H{"error": "transfer expired", "state": curState})
+			return nil, false, false
+		}
+		if transferStateIsTerminal(curState) || cleanupPending {
+			if curState == transferStateExpired {
+				c.JSON(http.StatusGone, gin.H{"error": "transfer expired", "state": curState})
+				return nil, false, false
+			}
+			c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active", "state": curState})
+			return nil, false, false
+		}
 	}
 	if expectedAgentUUID != clientUUID {
 		c.JSON(http.StatusForbidden, gin.H{"error": "transfer does not belong to this agent"})
@@ -1815,6 +2276,10 @@ func authenticateAgentTransferWithReplay(c *gin.Context, allowCompleteReplay boo
 		c.JSON(http.StatusForbidden, gin.H{"error": ErrLeaseInactive.Error()})
 		return nil, false, false
 	}
+	// The agent has connected over the HTTP data plane for this transfer; remove
+	// any queued V2 delivery event immediately so its expiry sweep cannot kill
+	// an active long-running WebSocket transfer.
+	agent_runtime.RemoveV2EventsByTaskID(expectedAgentUUID, opID)
 	return tr, false, true
 }
 
@@ -1882,6 +2347,7 @@ func handleAgentTransferGetChunk(c *gin.Context) {
 		c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active"})
 		return
 	}
+	tr.AgentActivated = true
 	if tr.ActivatedAt.IsZero() {
 		tr.ActivatedAt = now
 	}
@@ -1897,12 +2363,6 @@ func handleAgentTransferGetChunk(c *gin.Context) {
 	c.Header("X-Lite-Transfer-EOF", strconv.FormatBool(eof))
 	c.Status(http.StatusOK)
 	if length == 0 {
-		tr.mu.Lock()
-		if !tr.CleanupPending && !transferStateIsTerminal(tr.State) {
-			tr.recordAgentRangeLocked(offset, offset, size)
-			tr.LastActivity = mcpTransferNowFunc()
-		}
-		tr.mu.Unlock()
 		return
 	}
 
@@ -1912,13 +2372,13 @@ func handleAgentTransferGetChunk(c *gin.Context) {
 		req: c.Request.Context(),
 		r:   section,
 	}
+	rc := http.NewResponseController(c.Writer)
+	_ = rc.SetWriteDeadline(time.Now().Add(mcpTransferChunkWriteTimeout))
+	defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
 	buf := make([]byte, mcpTransferCopyBufBytes)
-	written, copyErr := io.CopyBuffer(c.Writer, reader, buf)
+	_, _ = io.CopyBuffer(c.Writer, reader, buf)
 	tr.mu.Lock()
 	if !tr.CleanupPending && !transferStateIsTerminal(tr.State) {
-		if copyErr == nil && written == length {
-			tr.recordAgentRangeLocked(offset, offset+written, size)
-		}
 		tr.LastActivity = mcpTransferNowFunc()
 	}
 	tr.mu.Unlock()
@@ -1929,126 +2389,16 @@ func handleAgentTransferPostChunk(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !tr.beginIO() {
-		c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active"})
-		return
-	}
-	defer tr.endIO()
-
-	tr.ioMu.Lock()
-	defer tr.ioMu.Unlock()
-
-	tr.mu.Lock()
-	if tr.CleanupPending || transferStateIsTerminal(tr.State) {
-		tr.mu.Unlock()
-		c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active"})
-		return
-	}
-	direction := tr.Direction
-	state := tr.State
-	declaredSize := tr.DeclaredSize
-	currentOffset := tr.TransferredBytes
-	lastStart := tr.LastChunkStart
-	hasLast := tr.HasLastChunk
-	tempPath := tr.TempPath
-	tr.mu.Unlock()
-
-	if direction != transferDirDownload {
-		c.JSON(http.StatusMethodNotAllowed, gin.H{"error": "transfer is not a download"})
-		return
-	}
-	if state != transferStateCollecting {
-		c.JSON(http.StatusConflict, gin.H{"error": "download is not collecting chunks", "state": state})
-		return
-	}
-	start, end, total, err := parseContentRange(c.GetHeader("Content-Range"))
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-	chunkLen := end - start + 1
-	if chunkLen <= 0 || chunkLen > mcpTransferChunkBytes {
-		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "chunk exceeds 5 MiB limit"})
-		return
-	}
-	if declaredSize == 0 && !hasLast && currentOffset == 0 {
-		if err := reserveAdditionalTransferBytes(tr, total); err != nil {
-			status := http.StatusInsufficientStorage
-			if strings.Contains(err.Error(), "2 GiB") {
-				status = http.StatusRequestEntityTooLarge
-			} else if strings.Contains(err.Error(), "no longer active") {
-				status = http.StatusGone
-			}
-			c.JSON(status, gin.H{"error": err.Error()})
-			return
-		}
-		declaredSize = total
-	} else if total != declaredSize {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Content-Range total mismatch"})
-		return
-	}
-	if start != currentOffset {
-		if hasLast && start == lastStart && end+1 == currentOffset {
-			matched, cmpErr := compareChunkWithFile(c, tempPath, start, chunkLen, tr.ctx)
-			if cmpErr != nil {
-				if errors.Is(cmpErr, context.Canceled) {
-					c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active"})
-					return
-				}
-				c.JSON(http.StatusBadRequest, gin.H{"error": cmpErr.Error()})
-				return
-			}
-			if !matched {
-				c.Header("Upload-Offset", strconv.FormatInt(currentOffset, 10))
-				c.JSON(http.StatusConflict, gin.H{"error": "idempotent retry payload mismatch", "upload_offset": currentOffset})
-				return
-			}
-			tr.mu.Lock()
-			if tr.CleanupPending || transferStateIsTerminal(tr.State) {
-				tr.mu.Unlock()
-				c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active"})
-				return
-			}
-			tr.LastActivity = mcpTransferNowFunc()
-			curState := tr.State
-			tr.mu.Unlock()
-			c.Header("Upload-Offset", strconv.FormatInt(currentOffset, 10))
-			c.JSON(http.StatusOK, gin.H{"transfer_id": tr.ID, "upload_offset": currentOffset, "state": curState})
-			return
-		}
-		c.Header("Upload-Offset", strconv.FormatInt(currentOffset, 10))
-		c.JSON(http.StatusConflict, gin.H{"error": "chunks must be pushed sequentially", "upload_offset": currentOffset})
-		return
-	}
-
-	written, statusCode, writeErr := writeChunkToTempFile(c, tempPath, start, chunkLen, tr.ctx)
-	if writeErr != nil {
-		c.JSON(statusCode, gin.H{"error": writeErr.Error()})
-		return
-	}
-	nextOffset := start + written
-	now := mcpTransferNowFunc()
-	tr.mu.Lock()
-	if tr.CleanupPending || transferStateIsTerminal(tr.State) ||
-		tr.State != transferStateCollecting || tr.TransferredBytes != start {
-		tr.mu.Unlock()
-		c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active"})
-		return
-	}
-	if tr.ActivatedAt.IsZero() {
-		tr.ActivatedAt = now
-	}
-	tr.LastActivity = now
-	tr.LastChunkStart = start
-	tr.HasLastChunk = true
-	tr.TransferredBytes = nextOffset
-	tr.mu.Unlock()
-
-	c.Header("Upload-Offset", strconv.FormatInt(nextOffset, 10))
-	c.JSON(http.StatusOK, gin.H{
-		"transfer_id":   tr.ID,
-		"upload_offset": nextOffset,
-		"state":         transferStateCollecting,
+	receiveTransferChunk(c, tr, chunkReceiveSpec{
+		expectedDirection: transferDirDownload,
+		wrongDirMsg:       "transfer is not a download",
+		stateAllowed:      func(s string) bool { return s == transferStateCollecting },
+		wrongStateMsg:     "download is not collecting chunks",
+		nextState:         transferStateCollecting,
+		allowInitialSize:  true,
+		isAgent:           true,
+		mismatchTotalMsg:  "Content-Range total mismatch",
+		nonSeqMsg:         "chunks must be pushed sequentially",
 	})
 }
 
@@ -2147,8 +2497,6 @@ func handleAgentTransferComplete(c *gin.Context) {
 	declaredSize := tr.DeclaredSize
 	transferred := tr.TransferredBytes
 	expectedSHA := tr.ExpectedSHA256
-	tempPath := tr.TempPath
-	agentServed := tr.AgentServed
 	tr.mu.Unlock()
 
 	if direction == transferDirUpload {
@@ -2156,31 +2504,29 @@ func handleAgentTransferComplete(c *gin.Context) {
 			c.JSON(http.StatusConflict, gin.H{"error": "upload cannot be finalized in current state", "state": state})
 			return
 		}
-		tr.mu.Lock()
-		agentServed = tr.AgentServed
-		tr.mu.Unlock()
-		if declaredSize > 0 && !agentServed {
-			c.JSON(http.StatusConflict, gin.H{"error": "agent has not fetched the complete file"})
-			return
-		}
 		if body.Size != nil && *body.Size != declaredSize {
-			terminateTransferLockedIO(tr, transferStateFailed, "agent reported size mismatch", opFailed)
-			c.JSON(http.StatusConflict, gin.H{"error": "agent reported size mismatch"})
+			terminateTransfer(tr, transferStateFailed, "agent reported size mismatch", opFailed)
+			c.JSON(http.StatusConflict, gin.H{"error": "agent reported size mismatch", "state": transferStateFailed})
 			return
 		}
-		if expectedSHA != "" && !strings.EqualFold(sha, expectedSHA) {
-			if sha == "" {
-				c.JSON(http.StatusConflict, gin.H{"error": "agent sha256 is required"})
-				return
+		if expectedSHA != "" && (sha == "" || !strings.EqualFold(sha, expectedSHA)) {
+			terminateTransfer(tr, transferStateFailed, "agent reported sha256 mismatch", opFailed)
+			c.JSON(http.StatusConflict, gin.H{"error": "agent reported sha256 mismatch", "state": transferStateFailed})
+			return
+		}
+		now := mcpTransferNowFunc()
+		tr.mu.Lock()
+		if !tr.CleanupPending && !transferStateIsTerminal(tr.State) {
+			tr.AgentActivated = true
+			if tr.ActivatedAt.IsZero() {
+				tr.ActivatedAt = now
 			}
-			terminateTransferLockedIO(tr, transferStateFailed, "agent reported sha256 mismatch", opFailed)
-			c.JSON(http.StatusConflict, gin.H{"error": "agent reported sha256 mismatch"})
-			return
 		}
+		tr.mu.Unlock()
 		if beforeUploadCompleteCommitFn != nil {
 			beforeUploadCompleteCommitFn(tr.ID)
 		}
-		if !terminateTransferWithIO(tr, transferStateCompleted, "", opSucceeded, true, sha) {
+		if !terminateTransferWithDispatch(tr, transferStateCompleted, "", opSucceeded, false, sha) {
 			if replyCompletedReplay() {
 				return
 			}
@@ -2211,8 +2557,8 @@ func handleAgentTransferComplete(c *gin.Context) {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid file size"})
 				return
 			}
-			if *body.Size != transferred {
-				c.JSON(http.StatusConflict, gin.H{"error": "collected byte count does not match declared size", "collected": transferred, "size": *body.Size})
+			if *body.Size != transferred || (declaredSize > 0 && *body.Size != declaredSize) {
+				c.JSON(http.StatusConflict, gin.H{"error": "collected byte count does not match declared size", "collected": transferred, "size": *body.Size, "declared_bytes": declaredSize})
 				return
 			}
 			declaredSize = *body.Size
@@ -2220,18 +2566,6 @@ func handleAgentTransferComplete(c *gin.Context) {
 			c.JSON(http.StatusConflict, gin.H{"error": "download is incomplete", "collected": transferred, "declared_bytes": declaredSize})
 			return
 		}
-		sum, hashErr := hashFileSHA256(tempPath)
-		if hashErr != nil {
-			terminateTransferLockedIO(tr, transferStateFailed, "failed to hash download", opFailed)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to hash download"})
-			return
-		}
-		if sha != "" && !strings.EqualFold(sha, sum) {
-			terminateTransferLockedIO(tr, transferStateFailed, "agent reported sha256 mismatch", opFailed)
-			c.JSON(http.StatusConflict, gin.H{"error": "agent reported sha256 mismatch"})
-			return
-		}
-		sha = sum
 		now := mcpTransferNowFunc()
 		tr.mu.Lock()
 		if tr.CleanupPending || transferStateIsTerminal(tr.State) || tr.State != transferStateCollecting {
@@ -2240,6 +2574,7 @@ func handleAgentTransferComplete(c *gin.Context) {
 			c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active", "state": curState})
 			return
 		}
+		tr.AgentActivated = true
 		tr.DeclaredSize = declaredSize
 		tr.ActualSHA256 = sha
 		tr.State = transferStateReady
@@ -2316,6 +2651,19 @@ func createTransferTempFile(transferID string) (string, error) {
 	return filePath, nil
 }
 
+type diskWriteTracker struct {
+	w        io.Writer
+	writeErr error
+}
+
+func (d *diskWriteTracker) Write(p []byte) (int, error) {
+	n, err := d.w.Write(p)
+	if err != nil {
+		d.writeErr = err
+	}
+	return n, err
+}
+
 func writeChunkToTempFile(c *gin.Context, tempPath string, offset, expectedLen int64, transferCtx context.Context) (int64, int, error) {
 	file, err := os.OpenFile(tempPath, os.O_RDWR, 0o600)
 	if err != nil {
@@ -2325,16 +2673,26 @@ func writeChunkToTempFile(c *gin.Context, tempPath string, offset, expectedLen i
 	if _, err := file.Seek(offset, io.SeekStart); err != nil {
 		return 0, http.StatusInternalServerError, errors.New("failed to seek temporary transfer file")
 	}
+	rc := http.NewResponseController(c.Writer)
+	_ = rc.SetReadDeadline(time.Now().Add(mcpTransferChunkReadTimeout))
+	defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, expectedLen+mcpTransferMaxChunkOverhead)
 	reader := &contextReader{
 		ctx: transferCtx,
 		req: c.Request.Context(),
 		r:   io.LimitReader(c.Request.Body, expectedLen+1),
 	}
+	dst := &diskWriteTracker{w: file}
 	buf := make([]byte, mcpTransferCopyBufBytes)
-	written, err := io.CopyBuffer(file, reader, buf)
+	written, err := io.CopyBuffer(dst, reader, buf)
 	if err != nil {
 		_ = file.Truncate(offset)
+		if dst.writeErr != nil {
+			if strings.Contains(strings.ToLower(dst.writeErr.Error()), "no space left") {
+				return 0, http.StatusInsufficientStorage, errors.New("insufficient temporary transfer storage")
+			}
+			return 0, http.StatusInternalServerError, errors.New("failed to write temporary transfer file")
+		}
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			return 0, http.StatusRequestEntityTooLarge, errors.New("chunk body exceeds expected size")
@@ -2361,6 +2719,9 @@ func compareChunkWithFile(c *gin.Context, tempPath string, offset, expectedLen i
 	}
 	defer file.Close()
 	existing := io.NewSectionReader(file, offset, expectedLen)
+	rc := http.NewResponseController(c.Writer)
+	_ = rc.SetReadDeadline(time.Now().Add(mcpTransferChunkReadTimeout))
+	defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, expectedLen+mcpTransferMaxChunkOverhead)
 	incoming := &contextReader{
 		ctx: transferCtx,
@@ -2400,15 +2761,16 @@ func compareChunkWithFile(c *gin.Context, tempPath string, offset, expectedLen i
 	return true, nil
 }
 
-func hashFileSHA256(filePath string) (string, error) {
+func hashFileSHA256(ctx context.Context, filePath string) (string, error) {
 	file, err := os.Open(filePath)
 	if err != nil {
 		return "", err
 	}
 	defer file.Close()
 	hasher := sha256.New()
+	reader := &contextReader{ctx: ctx, r: file}
 	buf := make([]byte, mcpTransferCopyBufBytes)
-	if _, err := io.CopyBuffer(hasher, file, buf); err != nil {
+	if _, err := io.CopyBuffer(hasher, reader, buf); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(hasher.Sum(nil)), nil

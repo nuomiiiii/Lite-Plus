@@ -46,14 +46,18 @@ func nodemgtChainUpsert(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc
 	st := nodemgtST()
 	p.ID = strings.TrimSpace(p.ID)
 	p.Mode = strings.TrimSpace(p.Mode)
-	if p.Mode == "" && p.ID != "" {
-		existing, err := st.GetChainView(p.ID)
+	var existing *store.ChainView
+	if p.ID != "" {
+		var err error
+		existing, err = st.GetChainView(p.ID)
 		if err != nil {
 			return nil, nodemgtErr(err)
 		}
-		p.Mode = existing.Mode
+		if p.Mode == "" {
+			p.Mode = existing.Mode
+		}
 	}
-	if p.Mode == "reverse" && (p.Enabled == nil || *p.Enabled) {
+	if p.Mode == "reverse" {
 		if len(p.SourceInboundIDs) != 1 || strings.TrimSpace(p.SourceInboundIDs[0]) == "" {
 			return nil, nodemgtErr(fmt.Errorf("%w: chain_reverse_endpoints", store.ErrInvalid))
 		}
@@ -65,8 +69,20 @@ func nodemgtChainUpsert(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc
 		if home == "" || source.NodeUUID == home {
 			return nil, nodemgtErr(fmt.Errorf("%w: chain_reverse_endpoints", store.ErrInvalid))
 		}
-		if !clients.VLESSReverseSupported(source.NodeUUID) || !clients.VLESSReverseSupported(home) {
-			return nil, nodemgtErr(fmt.Errorf("%w: chain_reverse_agent_required", store.ErrInvalid))
+		effectiveEnabled := true
+		if p.Enabled != nil {
+			effectiveEnabled = *p.Enabled
+		} else if existing != nil {
+			effectiveEnabled = existing.Enabled
+		}
+		if effectiveEnabled {
+			if !clients.VLESSReverseSupported(source.NodeUUID) || !clients.VLESSReverseSupported(home) {
+				return nil, nodemgtErr(fmt.Errorf("%w: chain_reverse_agent_required", store.ErrInvalid))
+			}
+		} else {
+			if _, err := clients.GetClientByUUID(home); err != nil {
+				return nil, nodemgtErr(fmt.Errorf("%w: chain_reverse_endpoints", store.ErrInvalid))
+			}
 		}
 	}
 	view, nodes, err := st.UpsertChain(store.ChainUpsert{
