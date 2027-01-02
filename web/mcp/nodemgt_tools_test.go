@@ -573,3 +573,95 @@ func TestMCPNodemgtRedactsAndPreservesHysteria2ObfsPassword(t *testing.T) {
 		t.Fatal("expected invalid obfs_type to be rejected")
 	}
 }
+
+func TestMCPNodemgtPlanDeleteUnassignsAndRecalculatesUsage(t *testing.T) {
+	dsn := fmt.Sprintf("file:mcp-nodemgt-plandel-%d?mode=memory&cache=shared", time.Now().UnixNano())
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := store.New(db)
+	if err := st.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	prevDB := mcpNodemgtDB
+	mcpNodemgtDB = func() *gorm.DB { return db }
+	t.Cleanup(func() { mcpNodemgtDB = prevDB })
+
+	allLease := models.MCPLease{ID: "lease-all", AllNodes: true}
+	plan := nmmodels.Plan{Name: "DownPlan", TrafficBytes: 10000, DurationDays: 30, TrafficMode: nmmodels.TrafficModeDown}
+	if err := st.UpsertPlan(&plan); err != nil {
+		t.Fatal(err)
+	}
+	user := nmmodels.NodeUser{
+		NodeUUID:      "node-a",
+		Username:      "mcp-alice",
+		Status:        nmmodels.UserActive,
+		QuotaBytes:    10000,
+		UsedUpBytes:   400,
+		UsedDownBytes: 600,
+		UsedBytes:     600,
+	}
+	if err := st.UpsertUser(&user); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveAssignment(&nmmodels.Assignment{
+		UserID: user.ID, PlanID: plan.ID, StartsAt: time.Now().UTC(), OperationID: "mcp-init-asg",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Updating user traffic_mode via MCP must immediately recalculate used_bytes.
+	if _, err := callNodemgtTool(nil, allLease, "nodemgt_users", map[string]any{
+		"action":       "upsert",
+		"id":           user.ID,
+		"traffic_mode": "up",
+	}); err != nil {
+		t.Fatalf("mcp user traffic_mode update failed: %v", err)
+	}
+	got, err := st.GetUser(user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.UsedBytes != 400 {
+		t.Fatalf("expected used_bytes=400 after switching to up, got %d", got.UsedBytes)
+	}
+
+	// Reset user back to inherit plan ("down") -> used_bytes=600.
+	if _, err := callNodemgtTool(nil, allLease, "nodemgt_users", map[string]any{
+		"action":       "upsert",
+		"id":           user.ID,
+		"traffic_mode": "",
+	}); err != nil {
+		t.Fatalf("mcp user inherit traffic_mode failed: %v", err)
+	}
+	got, err = st.GetUser(user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.UsedBytes != 600 {
+		t.Fatalf("expected used_bytes=600 when inheriting down plan, got %d", got.UsedBytes)
+	}
+
+	// Deleting plan via MCP must unassign users, clear quota_bytes, and recalculate used_bytes to both (1000).
+	if _, err := callNodemgtTool(nil, allLease, "nodemgt_plans", map[string]any{
+		"action": "delete",
+		"id":     plan.ID,
+	}); err != nil {
+		t.Fatalf("mcp plan delete failed: %v", err)
+	}
+	got, err = st.GetUser(user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.QuotaBytes != 0 || got.UsedBytes != 1000 {
+		t.Fatalf("expected quota_bytes=0 and used_bytes=1000 after plan delete, got quota=%d used=%d", got.QuotaBytes, got.UsedBytes)
+	}
+	asgs, err := st.ListAssignments(user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(asgs) != 0 {
+		t.Fatalf("expected assignments cleared after MCP plan delete, got %d", len(asgs))
+	}
+}

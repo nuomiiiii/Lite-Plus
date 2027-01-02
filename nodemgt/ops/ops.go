@@ -76,6 +76,9 @@ func (s *Service) Assign(actor, userID, planID, operationID string, now time.Tim
 		}
 		if len(existing) == 0 {
 			updates["used_bytes"] = int64(0)
+			updates["used_up_bytes"] = int64(0)
+			updates["used_down_bytes"] = int64(0)
+			updates["used_legacy_bytes"] = int64(0)
 			updates["traffic_reset_gen"] = gorm.Expr("traffic_reset_gen + 1")
 		}
 		if user.Status != models.UserDisabled {
@@ -86,6 +89,11 @@ func (s *Service) Assign(actor, userID, planID, operationID string, now time.Tim
 		}
 		if err := inner.SaveAssignment(asg); err != nil {
 			return err
+		}
+		if len(existing) > 0 {
+			if err := inner.SyncUserEffectiveUsedBytes(user.ID); err != nil {
+				return err
+			}
 		}
 		if err := inner.AddLedger(user.ID, "assign", operationID+"-grant", plan.TrafficBytes); err != nil && !errors.Is(err, store.ErrConflict) {
 			return err
@@ -162,6 +170,9 @@ func (s *Service) ApplyPlanToAssignees(actor, planID, operationID string, now ti
 			if err := inner.SaveAssignment(&next); err != nil {
 				return err
 			}
+			if err := inner.SyncUserEffectiveUsedBytes(userID); err != nil {
+				return err
+			}
 			return enqueueUserSync(inner, userID, "applyConfig", op)
 		})
 		if err != nil {
@@ -192,7 +203,7 @@ func (s *Service) Unassign(actor, userID, operationID string) error {
 		}).Error; err != nil {
 			return err
 		}
-		return nil
+		return inner.SyncUserEffectiveUsedBytes(userID)
 	})
 	if err != nil {
 		return err
@@ -390,18 +401,32 @@ func isStaticInboundAccountID(userID string) bool {
 	return strings.HasPrefix(userID, "socks-acct:") || strings.HasPrefix(userID, "http-acct:")
 }
 
+func satAddColumnExpr(col string, delta int64) any {
+	return gorm.Expr(
+		"CASE WHEN "+col+" > ? - ? THEN ? ELSE "+col+" + ? END",
+		int64(math.MaxInt64), delta, int64(math.MaxInt64), delta,
+	)
+}
+
 func (s *Service) RecordUsageFromNode(nodeUUID, userID string, bytes int64, batchID string) error {
 	return s.RecordUsageFromNodeWithResetGen(nodeUUID, userID, bytes, batchID, nil)
 }
 
 func (s *Service) RecordUsageFromNodeWithResetGen(nodeUUID, userID string, bytes int64, batchID string, resetGen *uint64) error {
-	if bytes <= 0 {
+	return s.RecordUsageFromNodeWithDirections(nodeUUID, userID, bytes, 0, 0, batchID, resetGen)
+}
+
+func (s *Service) RecordUsageFromNodeWithDirections(nodeUUID, userID string, bytes, upBytes, downBytes int64, batchID string, resetGen *uint64) error {
+	if bytes < 0 || upBytes < 0 || downBytes < 0 {
+		return fmt.Errorf("%w: usage bytes must be >= 0", store.ErrInvalid)
+	}
+	if bytes == 0 && upBytes == 0 && downBytes == 0 {
 		return nil
 	}
 	if isStaticInboundAccountID(strings.TrimSpace(userID)) {
 		return nil
 	}
-	if bytes > maxUsageBatchBytes {
+	if bytes > maxUsageBatchBytes || upBytes > maxUsageBatchBytes || downBytes > maxUsageBatchBytes {
 		return fmt.Errorf("%w: usage batch exceeds maximum allowed bytes", store.ErrInvalid)
 	}
 	if err := s.Store.UserOnNode(userID, nodeUUID); err != nil {
@@ -410,6 +435,7 @@ func (s *Service) RecordUsageFromNodeWithResetGen(nodeUUID, userID string, bytes
 	if strings.TrimSpace(batchID) == "" {
 		batchID = uuid.NewString()
 	}
+	hasSplit := upBytes > 0 || downBytes > 0
 	var pushTargets []string
 	err := s.Store.DB().Transaction(func(tx *gorm.DB) error {
 		inner := store.New(tx)
@@ -445,7 +471,28 @@ func (s *Service) RecordUsageFromNodeWithResetGen(nodeUUID, userID string, bytes
 		}
 		nodeMult := inner.NodeTrafficMultiplier(nodeUUID)
 		userMult := models.EffectiveTrafficMultiplier(before.TrafficMultiplier)
-		billedBytes := models.ScaleTrafficBytes(bytes, models.CombineTrafficMultipliers(nodeMult, userMult))
+		combinedMult := models.CombineTrafficMultipliers(nodeMult, userMult)
+
+		var billedBytes, billedUp, billedDown int64
+		if hasSplit {
+			billedUp = models.ScaleTrafficBytes(upBytes, combinedMult)
+			billedDown = models.ScaleTrafficBytes(downBytes, combinedMult)
+			mode, err := inner.EffectiveUserTrafficMode(userID)
+			if err != nil {
+				return err
+			}
+			switch mode {
+			case models.TrafficModeDown:
+				billedBytes = billedDown
+			case models.TrafficModeUp:
+				billedBytes = billedUp
+			default:
+				billedBytes = models.SatAddInt64(billedUp, billedDown)
+			}
+		} else {
+			billedBytes = models.ScaleTrafficBytes(bytes, combinedMult)
+		}
+
 		if err := inner.AddLedger(userID, "usage_dedup", dedupOp, billedBytes); errors.Is(err, store.ErrConflict) {
 			return nil
 		} else if err != nil {
@@ -472,11 +519,27 @@ func (s *Service) RecordUsageFromNodeWithResetGen(nodeUUID, userID string, bytes
 			"last_usage_op": lastOp,
 			"updated_at":    time.Now().UTC(),
 		}
-		if billedBytes > 0 {
-			updates["used_bytes"] = gorm.Expr(
-				"CASE WHEN used_bytes > ? - ? THEN ? ELSE used_bytes + ? END",
-				int64(math.MaxInt64), billedBytes, int64(math.MaxInt64), billedBytes,
-			)
+		unmigratedLegacy := !reset && before.UsedBytes > 0 && before.UsedUpBytes == 0 && before.UsedDownBytes == 0 && before.UsedLegacyBytes == 0
+		if hasSplit {
+			if unmigratedLegacy {
+				updates["used_legacy_bytes"] = before.UsedBytes
+			}
+			if billedUp > 0 {
+				updates["used_up_bytes"] = satAddColumnExpr("used_up_bytes", billedUp)
+			}
+			if billedDown > 0 {
+				updates["used_down_bytes"] = satAddColumnExpr("used_down_bytes", billedDown)
+			}
+			if billedBytes > 0 {
+				updates["used_bytes"] = satAddColumnExpr("used_bytes", billedBytes)
+			}
+		} else if billedBytes > 0 {
+			if unmigratedLegacy {
+				updates["used_legacy_bytes"] = models.SatAddInt64(before.UsedBytes, billedBytes)
+			} else {
+				updates["used_legacy_bytes"] = satAddColumnExpr("used_legacy_bytes", billedBytes)
+			}
+			updates["used_bytes"] = satAddColumnExpr("used_bytes", billedBytes)
 		}
 		res := tx.Model(&models.NodeUser{}).Where("id = ?", userID).Updates(updates)
 		if res.Error != nil {
@@ -501,28 +564,44 @@ func (s *Service) RecordUsageFromNodeWithResetGen(nodeUUID, userID string, bytes
 		}
 
 		if updated.QuotaBytes > 0 {
-			exhausted := updated.UsedBytes >= updated.QuotaBytes
-			crossedDecile := usageDecile(prevUsed, updated.QuotaBytes) < usageDecile(updated.UsedBytes, updated.QuotaBytes)
-			if exhausted || crossedDecile {
+			reportedBilled := models.ScaleTrafficBytes(bytes, combinedMult)
+			var drift int64
+			if billedBytes >= reportedBilled {
+				drift = billedBytes - reportedBilled
+			} else {
+				drift = reportedBilled - billedBytes
+			}
+			// Allow 1-byte rounding tolerance between Scale(up)+Scale(down) and Scale(up+down).
+			reportingNodeDrift := hasSplit && drift > 1
+			exhausted := billedBytes > 0 && updated.UsedBytes >= updated.QuotaBytes
+			crossedDecile := billedBytes > 0 && usageDecile(prevUsed, updated.QuotaBytes) < usageDecile(updated.UsedBytes, updated.QuotaBytes)
+			if exhausted || crossedDecile || reportingNodeDrift {
 				nodes, err := inner.NodeUUIDsForUser(userID)
 				if err != nil {
 					return err
 				}
-				var otherNodes []string
+				var syncTargets []string
 				for _, n := range nodes {
 					n = strings.TrimSpace(n)
-					if n == "" || n == strings.TrimSpace(nodeUUID) {
+					if n == "" {
 						continue
 					}
-					otherNodes = append(otherNodes, n)
+					if n == strings.TrimSpace(nodeUUID) {
+						if !reportingNodeDrift {
+							continue
+						}
+					} else if !exhausted && !crossedDecile {
+						continue
+					}
+					syncTargets = append(syncTargets, n)
 				}
-				if len(otherNodes) > 0 {
-					for _, targetNode := range otherNodes {
+				if len(syncTargets) > 0 {
+					for _, targetNode := range syncTargets {
 						if err := control.EnqueueSyncQuota(inner, targetNode, ""); err != nil {
 							return err
 						}
 					}
-					pushTargets = append(pushTargets, otherNodes...)
+					pushTargets = append(pushTargets, syncTargets...)
 				}
 			}
 		}
@@ -557,6 +636,9 @@ func (s *Service) ResetUserTraffic(userID string) error {
 		}
 		res := tx.Model(&models.NodeUser{}).Where("id = ?", user.ID).Updates(map[string]any{
 			"used_bytes":        int64(0),
+			"used_up_bytes":     int64(0),
+			"used_down_bytes":   int64(0),
+			"used_legacy_bytes": int64(0),
 			"traffic_reset_gen": gorm.Expr("traffic_reset_gen + 1"),
 			"updated_at":        time.Now().UTC(),
 		})

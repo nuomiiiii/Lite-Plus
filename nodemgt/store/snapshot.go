@@ -324,6 +324,13 @@ func (s *Store) NodeSnapshot(nodeUUID string) (map[string]any, error) {
 			}
 		}
 		view.TrafficMode = models.EffectiveUserTrafficMode(u.TrafficMode, planMode)
+		view.UsedBytes, _, _ = models.ResolveUserUsage(
+			view.TrafficMode,
+			u.UsedBytes,
+			u.UsedUpBytes,
+			u.UsedDownBytes,
+			u.UsedLegacyBytes,
+		)
 		snapUsers = append(snapUsers, view)
 	}
 	certs, err := s.ListCerts(nodeUUID)

@@ -2,6 +2,7 @@ package models
 
 import (
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -66,4 +67,53 @@ func EffectiveUserTrafficMode(userMode, planMode string) string {
 		return mode
 	}
 	return EffectivePlanTrafficMode(planMode)
+}
+
+// SatAddInt64 adds two non-negative int64 values, saturating at math.MaxInt64.
+func SatAddInt64(a, b int64) int64 {
+	if a <= 0 {
+		if b <= 0 {
+			return 0
+		}
+		return b
+	}
+	if b <= 0 {
+		return a
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+// ResolveUserUsage computes a user's mode-effective used bytes and the
+// Subscription-Userinfo (upload, download) components from its stored
+// directional and legacy unsplit counters.
+//
+// When directional and legacy counters are all zero (e.g. a legacy row not yet
+// backfilled or populated directly with used_bytes), it falls back to usedBytes.
+// Invariant: subUpload + subDownload == effectiveUsed (up to int64 saturation).
+func ResolveUserUsage(mode string, usedBytes, upBytes, downBytes, legacyBytes int64) (effectiveUsed, subUpload, subDownload int64) {
+	up := max(upBytes, 0)
+	down := max(downBytes, 0)
+	leg := max(legacyBytes, 0)
+	if up == 0 && down == 0 && leg == 0 {
+		used := max(usedBytes, 0)
+		if EffectivePlanTrafficMode(mode) == TrafficModeUp {
+			return used, used, 0
+		}
+		return used, 0, used
+	}
+	switch EffectivePlanTrafficMode(mode) {
+	case TrafficModeDown:
+		eff := SatAddInt64(down, leg)
+		return eff, 0, eff
+	case TrafficModeUp:
+		eff := SatAddInt64(up, leg)
+		return eff, eff, 0
+	default:
+		downTotal := SatAddInt64(down, leg)
+		eff := SatAddInt64(up, downTotal)
+		return eff, up, downTotal
+	}
 }

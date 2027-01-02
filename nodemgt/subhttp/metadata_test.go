@@ -305,3 +305,65 @@ func TestMetadataLoadErrorStillDeliversSubscription(t *testing.T) {
 	require.Empty(t, w.Header().Get("Profile-Title"))
 	require.Empty(t, w.Header().Get("Subscription-Userinfo"))
 }
+
+func TestSubscriptionUserinfoReflectsTrafficModeAndSplitCounters(t *testing.T) {
+	st, row := subscriptionFixture(t)
+	enableSubscriptionMetadata(t, st, false, true)
+
+	user, err := st.GetUser(row.UserID)
+	require.NoError(t, err)
+	user.QuotaBytes = 5000
+	user.UsedUpBytes = 300
+	user.UsedDownBytes = 700
+	user.UsedBytes = 1000
+	require.NoError(t, st.UpsertUser(user))
+
+	// Default both mode: real upload & download reported separately.
+	w := publicSubscription(st, row.Token, "?target=mihomo", "")
+	require.Equal(t, 200, w.Code)
+	require.Equal(t, "upload=300; download=700; total=5000", w.Header().Get("Subscription-Userinfo"))
+
+	// Plan-inherited down mode: upload is 0, download is 700.
+	plan := metadataPlan(t, st, user.ID, "DownPlan", time.Now().Add(-time.Hour), nil, time.Now(), false)
+	plan.TrafficMode = models.TrafficModeDown
+	require.NoError(t, st.UpsertPlan(&plan))
+	w = publicSubscription(st, row.Token, "?target=mihomo", "")
+	require.Equal(t, 200, w.Code)
+	require.Equal(t, "upload=0; download=700; total=5000", w.Header().Get("Subscription-Userinfo"))
+
+	// User-level override to up mode: upload is 300, download is 0.
+	user.TrafficMode = models.TrafficModeUp
+	require.NoError(t, st.UpsertUser(user))
+	w = publicSubscription(st, row.Token, "?target=mihomo", "")
+	require.Equal(t, 200, w.Code)
+	require.Equal(t, "upload=300; download=0; total=5000", w.Header().Get("Subscription-Userinfo"))
+
+	// Mixed with pre-upgrade legacy unsplit bytes (1000): included in billed direction.
+	user.UsedLegacyBytes = 1000
+	require.NoError(t, st.UpsertUser(user))
+	w = publicSubscription(st, row.Token, "?target=mihomo", "")
+	require.Equal(t, "upload=1300; download=0; total=5000", w.Header().Get("Subscription-Userinfo"))
+
+	user.TrafficMode = models.TrafficModeBoth
+	require.NoError(t, st.UpsertUser(user))
+	w = publicSubscription(st, row.Token, "?target=mihomo", "")
+	require.Equal(t, "upload=300; download=1700; total=5000", w.Header().Get("Subscription-Userinfo"))
+
+	// Even when Assignment.EndsAt is in the past while user.ExpiresAt was extended,
+	// Subscription-Userinfo still follows the latest assigned plan's traffic_mode
+	// so it matches userViews, NodeSnapshot, and ops billing.
+	user.TrafficMode = ""
+	user.UsedLegacyBytes = 0
+	user.UsedBytes = 700
+	future := time.Now().UTC().Add(24 * time.Hour)
+	user.ExpiresAt = &future
+	require.NoError(t, st.UpsertUser(user))
+	pastStart := time.Now().UTC().Add(-48 * time.Hour)
+	pastEnd := time.Now().UTC().Add(-time.Hour)
+	endedPlan := metadataPlan(t, st, user.ID, "EndedDownPlan", pastStart, &pastEnd, time.Now().UTC().Add(time.Minute), false)
+	endedPlan.TrafficMode = models.TrafficModeDown
+	require.NoError(t, st.UpsertPlan(&endedPlan))
+	w = publicSubscription(st, row.Token, "?target=mihomo", "")
+	require.Equal(t, 200, w.Code)
+	require.Equal(t, "upload=0; download=700; total=5000; expire="+strconv.FormatInt(future.Unix(), 10), w.Header().Get("Subscription-Userinfo"))
+}

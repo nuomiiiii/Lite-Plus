@@ -45,7 +45,7 @@ func loadSubscriptionMetadata(st *store.Store, userID string, at time.Time) (sub
 	if user.ExpiresAt != nil && !user.ExpiresAt.After(at) {
 		return empty, nil
 	}
-	plan, err := activeSubscriptionPlan(st, userID, at)
+	plan, fallbackPlanMode, err := subscriptionPlans(st, userID, at)
 	if err != nil {
 		return empty, err
 	}
@@ -66,23 +66,36 @@ func loadSubscriptionMetadata(st *store.Store, userID string, at time.Time) (sub
 	if strings.TrimSpace(user.SharedPoolID) != "" || (plan != nil && plan.SharedPool) {
 		return metadata, nil
 	}
-	// Only aggregate usage is stored. The split is a compatibility mapping, not
-	// a claim that all traffic was downloaded. Zero total means no finite quota.
-	metadata.userInfo = fmt.Sprintf("upload=0; download=%d; total=%d", max(user.UsedBytes, 0), max(user.QuotaBytes, 0))
+	planMode := fallbackPlanMode
+	if plan != nil {
+		planMode = plan.TrafficMode
+	}
+	effectiveMode := models.EffectiveUserTrafficMode(user.TrafficMode, planMode)
+	_, subUpload, subDownload := models.ResolveUserUsage(
+		effectiveMode,
+		user.UsedBytes,
+		user.UsedUpBytes,
+		user.UsedDownBytes,
+		user.UsedLegacyBytes,
+	)
+	// Zero total means no finite quota.
+	metadata.userInfo = fmt.Sprintf("upload=%d; download=%d; total=%d", subUpload, subDownload, max(user.QuotaBytes, 0))
 	if user.ExpiresAt != nil {
 		metadata.userInfo += fmt.Sprintf("; expire=%d", user.ExpiresAt.Unix())
 	}
 	return metadata, nil
 }
 
-func activeSubscriptionPlan(st *store.Store, userID string, at time.Time) (*models.Plan, error) {
+func subscriptionPlans(st *store.Store, userID string, at time.Time) (*models.Plan, string, error) {
 	assignments, err := st.ListAssignments(userID)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
+	latestPlanMode := ""
 	// Assignments are newest first, matching subscription template precedence.
-	for _, assignment := range assignments {
-		if assignment.StartsAt.After(at) || (assignment.EndsAt != nil && !assignment.EndsAt.After(at)) {
+	for i, assignment := range assignments {
+		active := !assignment.StartsAt.After(at) && (assignment.EndsAt == nil || assignment.EndsAt.After(at))
+		if !active && i > 0 {
 			continue
 		}
 		plan, err := st.GetPlan(assignment.PlanID)
@@ -90,11 +103,18 @@ func activeSubscriptionPlan(st *store.Store, userID string, at time.Time) (*mode
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
-		return plan, nil
+		if i == 0 {
+			// Match userViews, NodeSnapshot, and ops billing even if user.ExpiresAt
+			// was extended past assignment.EndsAt.
+			latestPlanMode = plan.TrafficMode
+		}
+		if active {
+			return plan, latestPlanMode, nil
+		}
 	}
-	return nil, nil
+	return nil, latestPlanMode, nil
 }
 
 func subscriptionNamePart(value string) string {

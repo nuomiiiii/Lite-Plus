@@ -123,4 +123,50 @@ func TestHandleV2RPCNodemgtUsageIgnoresUnownedAndHonorsResetGen(t *testing.T) {
 	if got.UsedBytes != 4096 {
 		t.Fatalf("expected used_bytes=4096, got %d", got.UsedBytes)
 	}
+
+	// 5. Split directional usage on a down-only user: upload-only batch (bytes=0,
+	// up_bytes=1000) records upload without incrementing billed used_bytes.
+	user.TrafficMode = nmmodels.TrafficModeDown
+	if err := st.SaveUserProfileWithOptions(user, false, true); err != nil {
+		t.Fatalf("set traffic_mode=down: %v", err)
+	}
+	resp = handleV2RPC(inbound.NodeUUID, v2.Request{
+		JSONRPC: v2.Version,
+		ID:      "u-split-up-only",
+		Method:  v2.MethodNodemgtUsage,
+		Params: map[string]any{
+			"user_id":   user.ID,
+			"bytes":     0,
+			"up_bytes":  1000,
+			"batch_id":  "b-split-up",
+			"reset_gen": 2,
+		},
+	}, false)
+	if resp.Error != nil {
+		t.Fatalf("unexpected error for upload-only split batch: %+v", resp.Error)
+	}
+	got, err = st.GetUser(user.ID)
+	if err != nil {
+		t.Fatalf("get user: %v", err)
+	}
+	if got.UsedUpBytes != 1000 || got.UsedDownBytes != 0 || got.UsedLegacyBytes != 4096 || got.UsedBytes != 4096 {
+		t.Fatalf("unexpected counters after upload-only batch: up=%d down=%d legacy=%d used=%d",
+			got.UsedUpBytes, got.UsedDownBytes, got.UsedLegacyBytes, got.UsedBytes)
+	}
+
+	// 6. Negative split bytes are rejected with JSON-RPC InvalidParams (-32602).
+	resp = handleV2RPC(inbound.NodeUUID, v2.Request{
+		JSONRPC: v2.Version,
+		ID:      "u-neg",
+		Method:  v2.MethodNodemgtUsage,
+		Params: map[string]any{
+			"user_id":  user.ID,
+			"bytes":    0,
+			"up_bytes": -10,
+			"batch_id": "b-neg",
+		},
+	}, false)
+	if resp.Error == nil || resp.Error.Code != -32602 {
+		t.Fatalf("expected RPC error -32602 for negative up_bytes, got err=%+v result=%#v", resp.Error, resp.Result)
+	}
 }

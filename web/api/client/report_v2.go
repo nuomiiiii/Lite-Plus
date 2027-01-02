@@ -229,17 +229,22 @@ func handleV2RPCWithContext(ctx context.Context, uuid string, req v2.Request, al
 		return v2.Success(req.ID, gin.H{"status": "success"})
 	case v2.MethodNodemgtUsage:
 		var params struct {
-			UserID   string  `json:"user_id"`
-			Bytes    int64   `json:"bytes"`
-			BatchID  string  `json:"batch_id"`
-			ResetGen *uint64 `json:"reset_gen,omitempty"`
+			UserID    string  `json:"user_id"`
+			Bytes     int64   `json:"bytes"`
+			UpBytes   int64   `json:"up_bytes,omitempty"`
+			DownBytes int64   `json:"down_bytes,omitempty"`
+			BatchID   string  `json:"batch_id"`
+			ResetGen  *uint64 `json:"reset_gen,omitempty"`
 		}
 		if err := bindV2Params(req.Params, &params); err != nil {
 			return v2.Error(req.ID, -32602, "invalid nodemgt usage", err.Error())
 		}
-		if err := ops.New(store.NewWithReadDBResolver(dbcore.GetDBInstance(), dbcore.GetReadDBInstance)).RecordUsageFromNodeWithResetGen(uuid, params.UserID, params.Bytes, params.BatchID, params.ResetGen); err != nil {
+		if err := ops.New(store.NewWithReadDBResolver(dbcore.GetDBInstance(), dbcore.GetReadDBInstance)).RecordUsageFromNodeWithDirections(uuid, params.UserID, params.Bytes, params.UpBytes, params.DownBytes, params.BatchID, params.ResetGen); err != nil {
 			if errors.Is(err, store.ErrForbidden) || errors.Is(err, store.ErrNotFound) {
 				return v2.Success(req.ID, gin.H{"status": "ignored"})
+			}
+			if errors.Is(err, store.ErrInvalid) {
+				return v2.Error(req.ID, -32602, "invalid nodemgt usage", err.Error())
 			}
 			return v2.Error(req.ID, -32000, "failed to record nodemgt usage", err.Error())
 		}

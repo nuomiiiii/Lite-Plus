@@ -1444,6 +1444,13 @@ func nodemgtUserUpsert(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	db := dbcore.GetDBInstance()
 	readSt := nodemgtST()
 	isNew := strings.TrimSpace(p.ID) == ""
+	if isNew {
+		p.UsedBytes = 0
+		p.UsedUpBytes = 0
+		p.UsedDownBytes = 0
+		p.UsedLegacyBytes = 0
+		p.TrafficResetGen = 0
+	}
 	before, _ := readSt.NodeIDsForUser(p.ID)
 	hadPlan := false
 	if !isNew {

@@ -1403,6 +1403,11 @@ func mcpNodemgtUsers(c *gin.Context, lease models.MCPLease, st *store.Store, arg
 			if err := st.DB().Model(&nmmodels.NodeUser{}).Where("id = ?", id).Updates(updates).Error; err != nil {
 				return nil, errTool(err.Error())
 			}
+			if hasTrafficMode {
+				if err := st.SyncUserEffectiveUsedBytes(id); err != nil {
+					return nil, errTool(err.Error())
+				}
+			}
 			updated, err := st.GetUser(id)
 			if err != nil {
 				return nil, errTool(err.Error())
@@ -1627,8 +1632,34 @@ func mcpNodemgtPlans(c *gin.Context, lease models.MCPLease, st *store.Store, arg
 		if id == "" {
 			return nil, errTool("id is required")
 		}
+		if _, err := st.GetPlan(id); err != nil {
+			return nil, errTool(err.Error())
+		}
+		var affected []string
+		if st.DB().Migrator().HasTable(&nmmodels.Assignment{}) {
+			var err error
+			affected, err = ops.New(st).UnassignPlan(mcpNodemgtActor(lease), id, "")
+			if err != nil {
+				return nil, errTool(err.Error())
+			}
+		}
 		if err := st.DeletePlan(id); err != nil {
 			return nil, errTool(err.Error())
+		}
+		seenNodes := map[string]struct{}{}
+		for _, userID := range affected {
+			nodes, _ := st.NodeUUIDsForUser(userID)
+			for _, nodeUUID := range nodes {
+				nodeUUID = strings.TrimSpace(nodeUUID)
+				if nodeUUID == "" {
+					continue
+				}
+				if _, ok := seenNodes[nodeUUID]; ok {
+					continue
+				}
+				seenNodes[nodeUUID] = struct{}{}
+				_ = control.PushPending(st, nodeUUID)
+			}
 		}
 		mcpNodemgtAudit(c, lease, "plan.delete", id, "")
 		return gin.H{"deleted": true, "id": id}, nil

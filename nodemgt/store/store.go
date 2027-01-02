@@ -139,6 +139,9 @@ func (s *Store) Migrate() error {
 	if err := s.backfillUserSortIndex(); err != nil {
 		return err
 	}
+	if err := s.backfillUserLegacyUsage(); err != nil {
+		return err
+	}
 	if err := s.pruneOrphanGrants(); err != nil {
 		return err
 	}
@@ -218,6 +221,12 @@ func (s *Store) backfillUserSortIndex() error {
 		}
 		return nil
 	})
+}
+
+func (s *Store) backfillUserLegacyUsage() error {
+	return s.db.Model(&models.NodeUser{}).
+		Where("used_bytes > 0 AND used_up_bytes = 0 AND used_down_bytes = 0 AND used_legacy_bytes = 0").
+		UpdateColumn("used_legacy_bytes", gorm.Expr("used_bytes")).Error
 }
 
 func (s *Store) pruneOrphanGrants() error {
@@ -1217,7 +1226,76 @@ func (s *Store) SaveUserProfileWithOptions(row *models.NodeUser, setMultiplier, 
 	if strings.TrimSpace(row.NodeUUID) != "" {
 		updates["node_uuid"] = row.NodeUUID
 	}
-	return s.db.Model(&models.NodeUser{}).Where("id = ?", row.ID).Updates(updates).Error
+	if err := s.db.Model(&models.NodeUser{}).Where("id = ?", row.ID).Updates(updates).Error; err != nil {
+		return err
+	}
+	if setTrafficMode {
+		return s.SyncUserEffectiveUsedBytes(row.ID)
+	}
+	return nil
+}
+
+func (s *Store) effectiveUserTrafficModeWrite(user *models.NodeUser) (string, error) {
+	if user == nil {
+		return models.TrafficModeBoth, ErrInvalid
+	}
+	if strings.TrimSpace(user.TrafficMode) != "" {
+		return models.EffectiveUserTrafficMode(user.TrafficMode, ""), nil
+	}
+	var asg models.Assignment
+	err := s.db.Where("user_id = ?", user.ID).Order("created_at DESC").First(&asg).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return models.EffectiveUserTrafficMode("", ""), nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var plan models.Plan
+	err = s.db.First(&plan, "id = ?", asg.PlanID).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return models.EffectiveUserTrafficMode("", ""), nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return models.EffectiveUserTrafficMode("", plan.TrafficMode), nil
+}
+
+// EffectiveUserTrafficMode resolves a user's active traffic accounting mode
+// from the write DB (user override, falling back to latest assigned plan, then both).
+func (s *Store) EffectiveUserTrafficMode(userID string) (string, error) {
+	var user models.NodeUser
+	if err := s.db.First(&user, "id = ?", userID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", ErrNotFound
+		}
+		return "", err
+	}
+	return s.effectiveUserTrafficModeWrite(&user)
+}
+
+// SyncUserEffectiveUsedBytes recomputes and persists a user's effective
+// used_bytes from its directional and legacy counters for its active mode.
+func (s *Store) SyncUserEffectiveUsedBytes(userID string) error {
+	var user models.NodeUser
+	if err := s.db.First(&user, "id = ?", userID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrNotFound
+		}
+		return err
+	}
+	mode, err := s.effectiveUserTrafficModeWrite(&user)
+	if err != nil {
+		return err
+	}
+	eff, _, _ := models.ResolveUserUsage(mode, user.UsedBytes, user.UsedUpBytes, user.UsedDownBytes, user.UsedLegacyBytes)
+	if eff == user.UsedBytes {
+		return nil
+	}
+	return s.db.Model(&models.NodeUser{}).Where("id = ?", user.ID).Updates(map[string]any{
+		"used_bytes": eff,
+		"updated_at": now(),
+	}).Error
 }
 
 func (s *Store) SetUserExpiryAndReset(id string, expires *time.Time, resetDay int, at time.Time) error {
@@ -1301,6 +1379,9 @@ func (s *Store) applyUserTrafficReset(user *models.NodeUser, at time.Time) (bool
 	}
 	if err := s.db.Model(&models.NodeUser{}).Where("id = ?", user.ID).Updates(map[string]any{
 		"used_bytes":          0,
+		"used_up_bytes":       0,
+		"used_down_bytes":     0,
+		"used_legacy_bytes":   0,
 		"traffic_reset_cycle": key,
 		"traffic_reset_gen":   gorm.Expr("traffic_reset_gen + 1"),
 		"updated_at":          at,
@@ -1308,6 +1389,9 @@ func (s *Store) applyUserTrafficReset(user *models.NodeUser, at time.Time) (bool
 		return false, err
 	}
 	user.UsedBytes = 0
+	user.UsedUpBytes = 0
+	user.UsedDownBytes = 0
+	user.UsedLegacyBytes = 0
 	user.TrafficResetCycle = key
 	user.TrafficResetGen++
 	return true, nil
@@ -1628,6 +1712,13 @@ func (s *Store) userViews(users []models.NodeUser) ([]UserView, error) {
 			}
 		}
 		view.EffectiveTrafficMode = models.EffectiveUserTrafficMode(user.TrafficMode, planMode)
+		view.UsedBytes, _, _ = models.ResolveUserUsage(
+			view.EffectiveTrafficMode,
+			user.UsedBytes,
+			user.UsedUpBytes,
+			user.UsedDownBytes,
+			user.UsedLegacyBytes,
+		)
 		view.Online = userOnline(user.LastSeenAt, at)
 		if view.Online {
 			view.OnlineIPs = concurrentUserIPs(ipsByUser[user.ID], at)
@@ -2085,11 +2176,15 @@ func (s *Store) ApplyUsageBatch(userID, opID string, bytes int64) error {
 	if userID == "" || opID == "" {
 		return ErrInvalid
 	}
-	res := s.db.Model(&models.NodeUser{}).Where("id = ? AND last_usage_op <> ?", userID, opID).Updates(map[string]any{
+	updates := map[string]any{
 		"used_bytes":    gorm.Expr("used_bytes + ?", bytes),
 		"last_usage_op": opID,
 		"updated_at":    now(),
-	})
+	}
+	if bytes > 0 {
+		updates["used_legacy_bytes"] = gorm.Expr("used_legacy_bytes + ?", bytes)
+	}
+	res := s.db.Model(&models.NodeUser{}).Where("id = ? AND last_usage_op <> ?", userID, opID).Updates(updates)
 	if res.Error != nil {
 		return res.Error
 	}
@@ -2141,9 +2236,10 @@ func (s *Store) AddUserUsage(nodeUUID, userID, batchID string, bytes int64) erro
 			lastOp = dedupOp
 		}
 		res := tx.Model(&models.NodeUser{}).Where("id = ?", userID).Updates(map[string]any{
-			"used_bytes":    gorm.Expr("used_bytes + ?", bytes),
-			"last_usage_op": lastOp,
-			"updated_at":    now(),
+			"used_bytes":        gorm.Expr("used_bytes + ?", bytes),
+			"used_legacy_bytes": gorm.Expr("used_legacy_bytes + ?", bytes),
+			"last_usage_op":     lastOp,
+			"updated_at":        now(),
 		})
 		if res.Error != nil {
 			return res.Error
