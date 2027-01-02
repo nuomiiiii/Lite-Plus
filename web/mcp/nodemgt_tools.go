@@ -25,11 +25,46 @@ const (
 
 func isMCPSecretKey(key string) bool {
 	switch strings.ToLower(strings.TrimSpace(key)) {
-	case "password", "ss_password", "pass", "uuid", "private_key", "privatekey", "reality_private_key", "key_pem", "token", "secret", "cf_api_token":
+	case "password", "ss_password", "obfs_password", "pass", "uuid", "private_key", "privatekey", "reality_private_key", "key_pem", "token", "secret", "cf_api_token":
 		return true
 	default:
 		return false
 	}
+}
+
+func mcpRestoreMaskedJSONSecrets(existingJSON, incomingJSON string, keys ...string) string {
+	if strings.TrimSpace(existingJSON) == "" || strings.TrimSpace(incomingJSON) == "" {
+		return incomingJSON
+	}
+	var inc map[string]any
+	if json.Unmarshal([]byte(incomingJSON), &inc) != nil || inc == nil {
+		return incomingJSON
+	}
+	var prev map[string]any
+	changed := false
+	for _, key := range keys {
+		val, ok := inc[key].(string)
+		if !ok || strings.TrimSpace(val) != mcpMaskedSecret {
+			continue
+		}
+		if prev == nil {
+			if json.Unmarshal([]byte(existingJSON), &prev) != nil || prev == nil {
+				return incomingJSON
+			}
+		}
+		if prevVal, ok := prev[key].(string); ok && strings.TrimSpace(prevVal) != "" {
+			inc[key] = prevVal
+			changed = true
+		}
+	}
+	if !changed {
+		return incomingJSON
+	}
+	b, err := json.Marshal(inc)
+	if err != nil {
+		return incomingJSON
+	}
+	return string(b)
 }
 
 func mcpRejectManagedJSONKeys(rawJSON string, keys ...string) error {
@@ -346,6 +381,7 @@ func nodemgtToolDescriptors() []gin.H {
 			"quota_bytes":    schema("Traffic quota in bytes (0 = unlimited)", "integer", false),
 			"rate_limit_bps": schema("Rate limit in bytes/sec (0 = unlimited)", "integer", false),
 			"device_limit":   schema("Max unique online IPs (0 = unlimited)", "integer", false),
+			"traffic_mode":   schema("Traffic accounting override: '' (follow plan) | both | down | up", "string", false),
 		}, []string{"action"})),
 		tool("nodemgt_plans", "Manage nodemgt plans (list, upsert, delete; requires all-nodes MCP lease)", objectSchema(gin.H{
 			"action":         action("list | upsert | delete"),
@@ -355,6 +391,7 @@ func nodemgtToolDescriptors() []gin.H {
 			"duration_days":  schema("Duration in days", "integer", false),
 			"rate_limit_bps": schema("Rate limit in bytes/sec", "integer", false),
 			"device_limit":   schema("Max unique online IPs", "integer", false),
+			"traffic_mode":   schema("Default traffic accounting mode: both | down | up", "string", false),
 		}, []string{"action"})),
 		tool("nodemgt_subscriptions", "Manage nodemgt subscriptions (list, upsert, delete; requires all-nodes MCP lease)", objectSchema(gin.H{
 			"action":      action("list | upsert | delete"),
@@ -687,7 +724,7 @@ func mcpNodemgtInbounds(c *gin.Context, lease models.MCPLease, st *store.Store, 
 			row.Port = port
 		}
 		if v, ok := args["settings_json"].(string); ok {
-			row.SettingsJSON = v
+			row.SettingsJSON = mcpRestoreMaskedJSONSecrets(row.SettingsJSON, v, "reality_private_key", "ss_password", "obfs_password")
 		}
 		if v, ok := args["stream_json"].(string); ok {
 			row.StreamJSON = v
@@ -839,7 +876,7 @@ func mcpNodemgtOutbounds(ctx context.Context, c *gin.Context, lease models.MCPLe
 			if err := mcpRejectManagedJSONKeys(v, "chain_managed", "route_managed", "chain_group", "chain_id"); err != nil {
 				return nil, err
 			}
-			row.SettingsJSON = v
+			row.SettingsJSON = mcpRestoreMaskedJSONSecrets(row.SettingsJSON, v, "password", "obfs_password")
 		}
 		if b := boolPtrArg(args, "enabled"); b != nil {
 			row.Enabled = *b
@@ -1286,39 +1323,111 @@ func mcpNodemgtUsers(c *gin.Context, lease models.MCPLease, st *store.Store, arg
 		return gin.H{"users": out}, nil
 	case "upsert":
 		id := strings.TrimSpace(stringArg(args, "id"))
+		nodeUUID := strings.TrimSpace(stringArg(args, "node_uuid"))
+		username := strings.TrimSpace(stringArg(args, "username"))
+		displayName := strings.TrimSpace(stringArg(args, "display_name"))
+		status := strings.TrimSpace(stringArg(args, "status"))
+		if status != "" && status != nmmodels.UserActive && status != nmmodels.UserDisabled && status != nmmodels.UserExpired {
+			return nil, errTool("status must be active, disabled, or expired")
+		}
+		var quotaBytes int64
+		_, hasQuota := args["quota_bytes"]
+		if hasQuota {
+			quotaBytes = int64Arg(args, "quota_bytes")
+			if quotaBytes < 0 {
+				return nil, errTool("quota_bytes must be >= 0")
+			}
+		}
+		var rateLimit int64
+		_, hasRate := args["rate_limit_bps"]
+		if hasRate {
+			rateLimit = int64Arg(args, "rate_limit_bps")
+			if rateLimit < 0 {
+				return nil, errTool("rate_limit_bps must be >= 0")
+			}
+		}
+		var deviceLimit int
+		_, hasDevices := args["device_limit"]
+		if hasDevices {
+			deviceLimit = int(int64Arg(args, "device_limit"))
+			if deviceLimit < 0 {
+				return nil, errTool("device_limit must be >= 0")
+			}
+		}
+		var trafficMode string
+		_, hasTrafficMode := args["traffic_mode"]
+		if hasTrafficMode {
+			var err error
+			trafficMode, err = nmmodels.NormalizeUserTrafficMode(stringArg(args, "traffic_mode"))
+			if err != nil {
+				return nil, errTool(err.Error())
+			}
+		}
 		var row nmmodels.NodeUser
 		if id != "" {
 			existing, err := st.GetUser(id)
 			if err != nil {
 				return nil, errTool(err.Error())
 			}
-			row = *existing
-		}
-		if v := strings.TrimSpace(stringArg(args, "node_uuid")); v != "" {
-			row.NodeUUID = v
-		}
-		if v := strings.TrimSpace(stringArg(args, "username")); v != "" {
-			row.Username = v
-		}
-		if v := strings.TrimSpace(stringArg(args, "display_name")); v != "" {
-			row.DisplayName = v
-		}
-		if v := strings.TrimSpace(stringArg(args, "status")); v != "" {
-			row.Status = v
-		} else if id == "" {
-			row.Status = nmmodels.UserActive
-		}
-		if _, ok := args["quota_bytes"]; ok {
-			row.QuotaBytes = int64Arg(args, "quota_bytes")
-		}
-		if _, ok := args["rate_limit_bps"]; ok {
-			row.RateLimitBps = int64Arg(args, "rate_limit_bps")
-		}
-		if _, ok := args["device_limit"]; ok {
-			row.DeviceLimit = int(int64Arg(args, "device_limit"))
-		}
-		if err := st.UpsertUser(&row); err != nil {
-			return nil, errTool(err.Error())
+			if nmmodels.IsRelayUser(existing.Kind, existing.Username) {
+				return nil, errTool("cannot modify internal relay user")
+			}
+			if username != "" && nmmodels.IsRelayUser("", username) {
+				return nil, errTool("reserved relay username")
+			}
+			updates := map[string]any{"updated_at": time.Now().UTC()}
+			if nodeUUID != "" {
+				updates["node_uuid"] = nodeUUID
+			}
+			if username != "" {
+				updates["username"] = username
+			}
+			if displayName != "" {
+				updates["display_name"] = displayName
+			}
+			if status != "" {
+				updates["status"] = status
+			}
+			if hasQuota {
+				updates["quota_bytes"] = quotaBytes
+			}
+			if hasRate {
+				updates["rate_limit_bps"] = rateLimit
+			}
+			if hasDevices {
+				updates["device_limit"] = deviceLimit
+			}
+			if hasTrafficMode {
+				updates["traffic_mode"] = trafficMode
+			}
+			if err := st.DB().Model(&nmmodels.NodeUser{}).Where("id = ?", id).Updates(updates).Error; err != nil {
+				return nil, errTool(err.Error())
+			}
+			updated, err := st.GetUser(id)
+			if err != nil {
+				return nil, errTool(err.Error())
+			}
+			row = *updated
+		} else {
+			if nmmodels.IsRelayUser("", username) {
+				return nil, errTool("reserved relay username")
+			}
+			if status == "" {
+				status = nmmodels.UserActive
+			}
+			row = nmmodels.NodeUser{
+				NodeUUID:     nodeUUID,
+				Username:     username,
+				DisplayName:  displayName,
+				Status:       status,
+				QuotaBytes:   quotaBytes,
+				RateLimitBps: rateLimit,
+				DeviceLimit:  deviceLimit,
+				TrafficMode:  trafficMode,
+			}
+			if err := st.UpsertUser(&row); err != nil {
+				return nil, errTool(err.Error())
+			}
 		}
 		nodes, _ := st.NodeUUIDsForUser(row.ID)
 		if row.NodeUUID != "" {
@@ -1444,30 +1553,72 @@ func mcpNodemgtPlans(c *gin.Context, lease models.MCPLease, st *store.Store, arg
 	case "upsert":
 		id := strings.TrimSpace(stringArg(args, "id"))
 		var row nmmodels.Plan
+		prevDuration := 0
 		if id != "" {
 			existing, err := st.GetPlan(id)
 			if err != nil {
 				return nil, errTool(err.Error())
 			}
 			row = *existing
+			prevDuration = existing.DurationDays
 		}
 		if v := strings.TrimSpace(stringArg(args, "name")); v != "" {
 			row.Name = v
 		}
 		if _, ok := args["traffic_bytes"]; ok {
-			row.TrafficBytes = int64Arg(args, "traffic_bytes")
+			v := int64Arg(args, "traffic_bytes")
+			if v < 0 {
+				return nil, errTool("traffic_bytes must be >= 0")
+			}
+			row.TrafficBytes = v
 		}
 		if _, ok := args["duration_days"]; ok {
 			row.DurationDays = int(int64Arg(args, "duration_days"))
 		}
 		if _, ok := args["rate_limit_bps"]; ok {
-			row.RateLimitBps = int64Arg(args, "rate_limit_bps")
+			v := int64Arg(args, "rate_limit_bps")
+			if v < 0 {
+				return nil, errTool("rate_limit_bps must be >= 0")
+			}
+			row.RateLimitBps = v
 		}
 		if _, ok := args["device_limit"]; ok {
-			row.DeviceLimit = int(int64Arg(args, "device_limit"))
+			v := int(int64Arg(args, "device_limit"))
+			if v < 0 {
+				return nil, errTool("device_limit must be >= 0")
+			}
+			row.DeviceLimit = v
+		}
+		if _, ok := args["traffic_mode"]; ok {
+			normMode, err := nmmodels.NormalizePlanTrafficMode(stringArg(args, "traffic_mode"))
+			if err != nil {
+				return nil, errTool(err.Error())
+			}
+			row.TrafficMode = normMode
 		}
 		if err := st.UpsertPlan(&row); err != nil {
 			return nil, errTool(err.Error())
+		}
+		if id != "" && st.DB().Migrator().HasTable(&nmmodels.Assignment{}) {
+			affected, err := ops.New(st).ApplyPlanToAssignees(mcpNodemgtActor(lease), row.ID, "", time.Now().UTC(), prevDuration)
+			if err != nil {
+				return nil, errTool(err.Error())
+			}
+			seenNodes := map[string]struct{}{}
+			for _, userID := range affected {
+				nodes, _ := st.NodeUUIDsForUser(userID)
+				for _, nodeUUID := range nodes {
+					nodeUUID = strings.TrimSpace(nodeUUID)
+					if nodeUUID == "" {
+						continue
+					}
+					if _, ok := seenNodes[nodeUUID]; ok {
+						continue
+					}
+					seenNodes[nodeUUID] = struct{}{}
+					_ = control.PushPending(st, nodeUUID)
+				}
+			}
 		}
 		mcpNodemgtAudit(c, lease, "plan.upsert", row.Name, row.ID)
 		return gin.H{"plan": row}, nil

@@ -314,13 +314,16 @@ func (s *Store) NodeSnapshot(nodeUUID string) (map[string]any, error) {
 				ExpiresAt: c.ExpiresAt,
 			})
 		}
-		if view.RateLimitBps <= 0 {
-			if asg, ok := latestAsg[u.ID]; ok && (asg.EndsAt == nil || asg.EndsAt.After(at)) {
-				if plan, pok := planByID[asg.PlanID]; pok {
+		planMode := ""
+		if asg, ok := latestAsg[u.ID]; ok {
+			if plan, pok := planByID[asg.PlanID]; pok {
+				planMode = plan.TrafficMode
+				if view.RateLimitBps <= 0 && (asg.EndsAt == nil || asg.EndsAt.After(at)) {
 					view.RateLimitBps = plan.RateLimitBps
 				}
 			}
 		}
+		view.TrafficMode = models.EffectiveUserTrafficMode(u.TrafficMode, planMode)
 		snapUsers = append(snapUsers, view)
 	}
 	certs, err := s.ListCerts(nodeUUID)

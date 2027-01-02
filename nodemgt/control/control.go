@@ -263,6 +263,7 @@ func BindFileCert(st *store.Store, row *models.Certificate) error {
 		return err
 	}
 	row.Source = models.CertSourceFile
+	row.RootCertID = ""
 	row.CertPath = strings.TrimSpace(row.CertPath)
 	row.KeyPath = strings.TrimSpace(row.KeyPath)
 	row.ChainPEM = ""
@@ -407,6 +408,7 @@ func RequestACME(st *store.Store, row *models.Certificate, testCA bool) error {
 		return fmt.Errorf("%w: source", store.ErrInvalid)
 	}
 	row.Source = models.CertSourceACME
+	row.RootCertID = ""
 	row.CertPath = ""
 	row.KeyPath = ""
 	if err := st.UpsertCert(row); err != nil {
@@ -444,6 +446,7 @@ func ApplyIssuedCert(st *store.Store, row *models.Certificate, issued *cert.Resu
 	}
 	row.Status = models.CertIssued
 	row.Source = models.CertSourceACME
+	row.RootCertID = ""
 	row.CertPath = ""
 	row.KeyPath = ""
 	row.ChainPEM = issued.ChainPEM
@@ -525,12 +528,35 @@ func IssueRootCert(ctx context.Context, st *store.Store, row *models.RootCertifi
 	if err != nil {
 		return err
 	}
+	var firstErr error
 	for i := range children {
-		if err := PushRootToNode(st, row, &children[i]); err != nil {
-			return err
+		if err := syncChildCertFromRoot(st, row, &children[i]); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if err := PushRootToNode(st, row, &children[i]); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
-	return nil
+	return firstErr
+}
+
+func syncChildCertFromRoot(st *store.Store, root *models.RootCertificate, child *models.Certificate) error {
+	if root == nil || child == nil {
+		return nil
+	}
+	child.RootCertID = root.ID
+	child.Domain = root.Domain
+	child.CoverWildcard = true
+	child.Source = models.CertSourceRoot
+	child.CertPath = ""
+	child.KeyPath = ""
+	child.ChainPEM = ""
+	child.Fingerprint = root.Fingerprint
+	child.Issuer = root.Issuer
+	child.NotAfter = root.NotAfter
+	child.Status = models.CertIssued
+	child.LastError = ""
+	return st.UpsertCert(child)
 }
 
 func DeployRootToNode(st *store.Store, root *models.RootCertificate, row *models.Certificate, shareDomain string) error {
@@ -553,20 +579,8 @@ func DeployRootToNode(st *store.Store, root *models.RootCertificate, row *models
 	if strings.TrimSpace(row.NodeUUID) == "" {
 		return fmt.Errorf("%w: node required", store.ErrInvalid)
 	}
-	row.RootCertID = root.ID
-	row.Domain = root.Domain
 	row.ShareDomain = shareDomain
-	row.CoverWildcard = true
-	row.Source = models.CertSourceRoot
-	row.CertPath = ""
-	row.KeyPath = ""
-	row.ChainPEM = ""
-	row.Fingerprint = root.Fingerprint
-	row.Issuer = root.Issuer
-	row.NotAfter = root.NotAfter
-	row.Status = models.CertIssued
-	row.LastError = ""
-	if err := st.UpsertCert(row); err != nil {
+	if err := syncChildCertFromRoot(st, root, row); err != nil {
 		return err
 	}
 	return PushRootToNode(st, root, row)

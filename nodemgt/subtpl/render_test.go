@@ -241,3 +241,36 @@ func TestSurgeWarningIdentifiesUnsupportedNodeFeatures(t *testing.T) {
 	require.NotContains(t, doc.Body, "jp.example.com")
 	require.Contains(t, doc.Body, "PROXY = select, DIRECT")
 }
+
+func TestHysteria2SalamanderTemplates(t *testing.T) {
+	nodes := []sub.Node{{
+		Name:         "HK HY2 Obfs",
+		Protocol:     "hysteria2",
+		Host:         "hy2.example.com",
+		Port:         8443,
+		Password:     "user-pass",
+		Type:         "quic",
+		Security:     "tls",
+		SNI:          "hy2.example.com",
+		ObfsType:     "salamander",
+		ObfsPassword: "salamander-key-99",
+	}}
+
+	clashDoc, err := Render("mihomo", DefaultTemplate("clash"), nodes, nil)
+	require.NoError(t, err)
+	require.Contains(t, clashDoc.Body, "obfs: salamander")
+	require.Contains(t, clashDoc.Body, "obfs-password: salamander-key-99")
+
+	sbDoc, err := Render("sing-box", DefaultTemplate("sing-box"), nodes, nil)
+	require.NoError(t, err)
+	require.Contains(t, sbDoc.Body, `"type": "salamander"`)
+	require.Contains(t, sbDoc.Body, `"password": "salamander-key-99"`)
+
+	loonDoc, err := Render("loon", DefaultTemplate("loon"), nodes, nil)
+	require.NoError(t, err)
+	require.Contains(t, loonDoc.Body, "salamander-password=salamander-key-99")
+
+	surgeDoc, err := Render("surge", DefaultTemplate("surge"), nodes, nil)
+	require.NoError(t, err)
+	require.Contains(t, surgeDoc.Body, `salamander-password="salamander-key-99"`)
+}

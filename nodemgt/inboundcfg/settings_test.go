@@ -315,3 +315,42 @@ func search(s, sub string) bool {
 	}
 	return false
 }
+
+func TestNormalizeHysteria2Obfs(t *testing.T) {
+	typ, pass, err := NormalizeHysteria2Obfs("hysteria2", " Salamander ", "  obfs-pw-123  ")
+	if err != nil || typ != "salamander" || pass != "obfs-pw-123" {
+		t.Fatalf("valid salamander: typ=%q pass=%q err=%v", typ, pass, err)
+	}
+	typ, pass, err = NormalizeHysteria2Obfs("hysteria2", "", "leftover")
+	if err != nil || typ != "" || pass != "" {
+		t.Fatalf("empty obfs should clear password: typ=%q pass=%q err=%v", typ, pass, err)
+	}
+	typ, pass, err = NormalizeHysteria2Obfs("hysteria2", "none", "leftover")
+	if err != nil || typ != "" || pass != "" {
+		t.Fatalf("none obfs should clear password: typ=%q pass=%q err=%v", typ, pass, err)
+	}
+	typ, pass, err = NormalizeHysteria2Obfs("vless", "salamander", "pw")
+	if err != nil || typ != "" || pass != "" {
+		t.Fatalf("non-hy2 should clear obfs: typ=%q pass=%q err=%v", typ, pass, err)
+	}
+	if _, _, err := NormalizeHysteria2Obfs("hysteria2", "xor", "pw"); err == nil {
+		t.Fatal("unsupported obfs type should fail")
+	}
+	if _, _, err := NormalizeHysteria2Obfs("hysteria2", "salamander", "   "); err == nil {
+		t.Fatal("empty obfs password should fail")
+	}
+	if _, _, err := NormalizeHysteria2Obfs("hysteria2", "salamander", "bad\npw"); err == nil {
+		t.Fatal("control character in obfs password should fail")
+	}
+	gotJSON, err := NormalizeHysteria2ObfsJSON("hysteria2", `{"transport":"quic","obfs_type":"SALAMANDER","obfs_password":" my-pass "}`)
+	if err != nil || !containsAll(gotJSON, []string{`"obfs_type":"salamander"`, `"obfs_password":"my-pass"`}) {
+		t.Fatalf("normalized json=%s err=%v", gotJSON, err)
+	}
+	clearedJSON, err := NormalizeHysteria2ObfsJSON("vless", `{"transport":"tcp","obfs_type":"salamander","obfs_password":"my-pass"}`)
+	if err != nil || contains(clearedJSON, "obfs_") {
+		t.Fatalf("non-hy2 json should strip obfs fields: %s err=%v", clearedJSON, err)
+	}
+	if _, err := NormalizeHysteria2ObfsJSON("hysteria2", `{"obfs_type":123}`); err == nil {
+		t.Fatal("non-string obfs_type must fail")
+	}
+}

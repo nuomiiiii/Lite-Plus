@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nuomiiiii/lite/nodemgt/models"
+	"github.com/nuomiiiii/lite/nodemgt/secretcrypt"
 	"github.com/nuomiiiii/lite/utils/instancekey"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/sqlite"
@@ -1259,4 +1260,223 @@ func TestResolveProbeCore(t *testing.T) {
 	// Node with no enabled inbounds preserves preferred core.
 	ssNoIn := &models.Outbound{NodeUUID: "empty-node", Name: "manual-ss", Core: models.CoreXray, Protocol: "shadowsocks", Enabled: true}
 	require.Equal(t, models.CoreXray, st.ResolveProbeCore(ssNoIn))
+}
+
+func TestSetUserExpiryAndResetInitializesEmptyCycleWhenDayAlreadyStored(t *testing.T) {
+	st := testDB(t)
+	// Simulates nodemgtUserUpsert creating a new user with traffic_reset_day=15
+	// before calling SetUserExpiryAndReset(..., 15, now).
+	user := &models.NodeUser{NodeUUID: "n1", Username: "new-reset", TrafficResetDay: 15, UsedBytes: 1234}
+	require.NoError(t, st.UpsertUser(user))
+	now := time.Date(2026, 10, 20, 8, 0, 0, 0, time.UTC)
+	require.NoError(t, st.SetUserExpiryAndReset(user.ID, nil, 15, now))
+
+	got, err := st.GetUser(user.ID)
+	require.NoError(t, err)
+	require.Equal(t, "2026-10-15", got.TrafficResetCycle)
+
+	// Next reset sweep in the same cycle must NOT wipe the new user's traffic.
+	ids, err := st.ApplyDueTrafficResets(now)
+	require.NoError(t, err)
+	require.Empty(t, ids)
+	got, err = st.GetUser(user.ID)
+	require.NoError(t, err)
+	require.Equal(t, int64(1234), got.UsedBytes)
+}
+
+func TestMigrateBackfillsStaleRootCertChildren(t *testing.T) {
+	st := testDB(t)
+	oldExp := time.Date(2027, 1, 23, 8, 57, 0, 0, time.UTC)
+	newExp := time.Date(2027, 3, 24, 8, 57, 0, 0, time.UTC)
+	root := &models.RootCertificate{
+		Domain:      "example.xyz",
+		Status:      models.CertIssued,
+		Fingerprint: "new-fp-2027",
+		Issuer:      "Let's Encrypt",
+		NotAfter:    &newExp,
+	}
+	require.NoError(t, st.UpsertRootCert(root))
+	child := &models.Certificate{
+		NodeUUID:      "node-1",
+		Domain:        "example.xyz",
+		RootCertID:    root.ID,
+		ShareDomain:   "hk.example.xyz",
+		CoverWildcard: true,
+		Source:        models.CertSourceRoot,
+		Status:        models.CertIssued,
+		Fingerprint:   "old-fp-2026",
+		Issuer:        "Old Issuer",
+		NotAfter:      &oldExp,
+	}
+	require.NoError(t, st.UpsertCert(child))
+
+	// A file-source cert with a stray root_cert_id must NOT be overwritten.
+	fileCert := &models.Certificate{
+		NodeUUID:    "node-1",
+		Domain:      "custom.example.com",
+		RootCertID:  root.ID,
+		Source:      models.CertSourceFile,
+		CertPath:    "/etc/ssl/custom.crt",
+		KeyPath:     "/etc/ssl/custom.key",
+		Status:      models.CertPending,
+		Fingerprint: "file-fp",
+	}
+	require.NoError(t, st.UpsertCert(fileCert))
+
+	require.NoError(t, st.Migrate())
+
+	got, err := st.GetCert(child.ID)
+	require.NoError(t, err)
+	require.Equal(t, "new-fp-2027", got.Fingerprint)
+	require.Equal(t, "Let's Encrypt", got.Issuer)
+	require.NotNil(t, got.NotAfter)
+	require.True(t, got.NotAfter.UTC().Equal(newExp))
+	require.Equal(t, models.CertIssued, got.Status)
+
+	gotFile, err := st.GetCert(fileCert.ID)
+	require.NoError(t, err)
+	require.Equal(t, models.CertSourceFile, gotFile.Source)
+	require.Equal(t, "file-fp", gotFile.Fingerprint)
+	require.Equal(t, models.CertPending, gotFile.Status)
+}
+
+func TestTrafficModePlanInheritanceAndUserOverride(t *testing.T) {
+	st := testDB(t)
+	planDown := &models.Plan{Name: "down-only", TrafficBytes: 1000, DurationDays: 30, TrafficMode: models.TrafficModeDown}
+	require.NoError(t, st.UpsertPlan(planDown))
+	require.Equal(t, models.TrafficModeDown, planDown.TrafficMode)
+
+	// Invalid modes must be rejected.
+	require.Error(t, st.UpsertPlan(&models.Plan{Name: "bad", TrafficMode: "invalid"}))
+	require.Error(t, st.UpsertUser(&models.NodeUser{NodeUUID: "n1", Username: "bad-u", TrafficMode: "invalid"}))
+
+	in := &models.Inbound{NodeUUID: "n1", Name: "vless-1", Protocol: "vless", Port: 443, Enabled: true}
+	require.NoError(t, st.UpsertInbound(in))
+
+	uInherit := &models.NodeUser{NodeUUID: "n1", Username: "inherit-user"}
+	uOverrideBoth := &models.NodeUser{NodeUUID: "n1", Username: "override-both", TrafficMode: models.TrafficModeBoth}
+	uOverrideUp := &models.NodeUser{NodeUUID: "n1", Username: "override-up", TrafficMode: models.TrafficModeUp}
+	uNoPlan := &models.NodeUser{NodeUUID: "n1", Username: "no-plan"}
+	for _, u := range []*models.NodeUser{uInherit, uOverrideBoth, uOverrideUp, uNoPlan} {
+		require.NoError(t, st.UpsertUser(u))
+		require.NoError(t, st.EnsureGrant(u.ID, in.ID))
+		_, _, err := st.IssueCredential(u.ID, "uuid", "", nil)
+		require.NoError(t, err)
+	}
+	for _, u := range []*models.NodeUser{uInherit, uOverrideBoth, uOverrideUp} {
+		require.NoError(t, st.SaveAssignment(&models.Assignment{
+			UserID:      u.ID,
+			PlanID:      planDown.ID,
+			StartsAt:    time.Now().UTC(),
+			OperationID: "op-" + u.ID,
+		}))
+	}
+
+	// Verify UserView fields.
+	views, err := st.ListUserViews("n1")
+	require.NoError(t, err)
+	viewByID := map[string]UserView{}
+	for _, v := range views {
+		viewByID[v.ID] = v
+	}
+	require.Equal(t, "", viewByID[uInherit.ID].TrafficMode)
+	require.Equal(t, models.TrafficModeDown, viewByID[uInherit.ID].EffectiveTrafficMode)
+
+	require.Equal(t, models.TrafficModeBoth, viewByID[uOverrideBoth.ID].TrafficMode)
+	require.Equal(t, models.TrafficModeBoth, viewByID[uOverrideBoth.ID].EffectiveTrafficMode)
+
+	require.Equal(t, models.TrafficModeUp, viewByID[uOverrideUp.ID].TrafficMode)
+	require.Equal(t, models.TrafficModeUp, viewByID[uOverrideUp.ID].EffectiveTrafficMode)
+
+	require.Equal(t, "", viewByID[uNoPlan.ID].TrafficMode)
+	require.Equal(t, models.TrafficModeBoth, viewByID[uNoPlan.ID].EffectiveTrafficMode)
+
+	// Verify NodeSnapshot resolves effective traffic_mode for each user.
+	snap, err := st.NodeSnapshot("n1")
+	require.NoError(t, err)
+	snapUsers, ok := snap["users"].([]snapshotUser)
+	require.True(t, ok)
+	snapMode := map[string]string{}
+	for _, su := range snapUsers {
+		snapMode[su.ID] = su.TrafficMode
+	}
+	require.Equal(t, models.TrafficModeDown, snapMode[uInherit.ID])
+	require.Equal(t, models.TrafficModeBoth, snapMode[uOverrideBoth.ID])
+	require.Equal(t, models.TrafficModeUp, snapMode[uOverrideUp.ID])
+	require.Equal(t, models.TrafficModeBoth, snapMode[uNoPlan.ID])
+
+	// Clearing user override back to "" restores plan inheritance ("down").
+	uOverrideBoth.TrafficMode = ""
+	require.NoError(t, st.SaveUserProfileWithOptions(uOverrideBoth, false, true))
+	snap2, err := st.NodeSnapshot("n1")
+	require.NoError(t, err)
+	for _, su := range snap2["users"].([]snapshotUser) {
+		if su.ID == uOverrideBoth.ID {
+			require.Equal(t, models.TrafficModeDown, su.TrafficMode)
+		}
+	}
+}
+
+func TestHysteria2ObfsSecretSealingAndValidation(t *testing.T) {
+	st := testDB(t)
+
+	// Invalid obfs type and missing password must be rejected on both inbound and outbound.
+	require.ErrorIs(t, st.UpsertInbound(&models.Inbound{
+		NodeUUID: "n1", Core: models.CoreSingBox, Name: "hy2-bad-type", Protocol: "hysteria2", Port: 8443,
+		SettingsJSON: `{"obfs_type":"xor","obfs_password":"abc"}`, Enabled: true,
+	}), ErrInvalid)
+	require.ErrorIs(t, st.UpsertInbound(&models.Inbound{
+		NodeUUID: "n1", Core: models.CoreSingBox, Name: "hy2-no-pass", Protocol: "hysteria2", Port: 8443,
+		SettingsJSON: `{"obfs_type":"salamander","obfs_password":""}`, Enabled: true,
+	}), ErrInvalid)
+	require.ErrorIs(t, st.UpsertOutbound(&models.Outbound{
+		NodeUUID: "n1", Core: models.CoreSingBox, Name: "hy2-out-bad", Protocol: "hysteria2",
+		SettingsJSON: `{"address":"1.2.3.4","port":8443,"obfs_type":"salamander","obfs_password":"   "}`, Enabled: true,
+	}), ErrInvalid)
+
+	// Valid inbound and outbound must seal obfs_password at rest and decrypt cleanly on read and BuildNodeTarget.
+	in := &models.Inbound{
+		NodeUUID: "n1", Core: models.CoreSingBox, Name: "hy2-obfs", Protocol: "hysteria2", Port: 8443,
+		SettingsJSON: `{"transport":"quic","security":"tls","obfs_type":"salamander","obfs_password":"in-obfs-secret"}`,
+		Enabled:      true,
+	}
+	require.NoError(t, st.UpsertInbound(in))
+
+	var rawIn models.Inbound
+	require.NoError(t, st.db.First(&rawIn, "id = ?", in.ID).Error)
+	require.NotContains(t, rawIn.SettingsJSON, "in-obfs-secret")
+	require.Contains(t, rawIn.SettingsJSON, secretcrypt.Prefix)
+
+	gotIn, err := st.GetInbound(in.ID)
+	require.NoError(t, err)
+	require.Contains(t, gotIn.SettingsJSON, `"obfs_password":"in-obfs-secret"`)
+
+	out := &models.Outbound{
+		NodeUUID: "n1", Core: models.CoreSingBox, Name: "hy2-out-obfs", Protocol: "hysteria2",
+		SettingsJSON: `{"address":"1.2.3.4","port":8443,"password":"hy2-pw","obfs_type":"salamander","obfs_password":"out-obfs-secret"}`,
+		Enabled:      true,
+	}
+	require.NoError(t, st.UpsertOutbound(out))
+
+	var rawOut models.Outbound
+	require.NoError(t, st.db.First(&rawOut, "id = ?", out.ID).Error)
+	require.NotContains(t, rawOut.SettingsJSON, "out-obfs-secret")
+	require.NotContains(t, rawOut.SettingsJSON, "hy2-pw")
+	require.Contains(t, rawOut.SettingsJSON, secretcrypt.Prefix)
+
+	gotOut, err := st.GetOutbound(out.ID)
+	require.NoError(t, err)
+	require.Contains(t, gotOut.SettingsJSON, `"obfs_password":"out-obfs-secret"`)
+	require.Contains(t, gotOut.SettingsJSON, `"password":"hy2-pw"`)
+
+	snap, err := st.NodeSnapshot("n1")
+	require.NoError(t, err)
+	snapInbounds, ok := snap["inbounds"].([]models.Inbound)
+	require.True(t, ok)
+	require.Len(t, snapInbounds, 1)
+	require.Contains(t, snapInbounds[0].SettingsJSON, `"obfs_password":"in-obfs-secret"`)
+	snapOutbounds, ok := snap["outbounds"].([]models.Outbound)
+	require.True(t, ok)
+	require.Len(t, snapOutbounds, 1)
+	require.Contains(t, snapOutbounds[0].SettingsJSON, `"obfs_password":"out-obfs-secret"`)
 }

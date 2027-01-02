@@ -133,6 +133,9 @@ func (s *Store) Migrate() error {
 	if err := s.backfillCertAutoRenew(); err != nil {
 		return err
 	}
+	if err := s.syncIssuedRootCertChildren(); err != nil {
+		return err
+	}
 	if err := s.backfillUserSortIndex(); err != nil {
 		return err
 	}
@@ -241,6 +244,83 @@ func (s *Store) backfillCertAutoRenew() error {
 	return s.SetSetting("cert_auto_renew_backfill", "1")
 }
 
+func sameTimePtr(a, b *time.Time) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.UTC().Equal(b.UTC())
+}
+
+// syncIssuedRootCertChildren repairs any root-deployed nodemgt_certs rows whose
+// NotAfter/Issuer/Fingerprint lagged behind their issued nodemgt_root_certs
+// parent after an earlier renewal.
+func (s *Store) syncIssuedRootCertChildren() error {
+	if !s.db.Migrator().HasTable(&models.RootCertificate{}) || !s.db.Migrator().HasTable(&models.Certificate{}) {
+		return nil
+	}
+	var roots []models.RootCertificate
+	if err := s.db.Where("status = ?", models.CertIssued).Find(&roots).Error; err != nil {
+		return err
+	}
+	if len(roots) == 0 {
+		return nil
+	}
+	rootByID := make(map[string]models.RootCertificate, len(roots))
+	rootIDs := make([]string, 0, len(roots))
+	for _, r := range roots {
+		if r.ID == "" || (r.Fingerprint == "" && r.NotAfter == nil) {
+			continue
+		}
+		rootByID[r.ID] = r
+		rootIDs = append(rootIDs, r.ID)
+	}
+	if len(rootIDs) == 0 {
+		return nil
+	}
+	var children []models.Certificate
+	for _, chunk := range chunkStrings(rootIDs, sqliteChunkSize) {
+		var part []models.Certificate
+		if err := s.db.Where("root_cert_id IN ? AND (source = ? OR source = '')", chunk, models.CertSourceRoot).Find(&part).Error; err != nil {
+			return err
+		}
+		children = append(children, part...)
+	}
+	stamp := now()
+	for _, child := range children {
+		root, ok := rootByID[child.RootCertID]
+		if !ok {
+			continue
+		}
+		if child.Fingerprint == root.Fingerprint &&
+			child.Issuer == root.Issuer &&
+			sameTimePtr(child.NotAfter, root.NotAfter) &&
+			child.Status == models.CertIssued &&
+			child.LastError == "" &&
+			child.Domain == root.Domain &&
+			child.Source == models.CertSourceRoot &&
+			child.CoverWildcard {
+			continue
+		}
+		if err := s.db.Model(&models.Certificate{}).Where("id = ?", child.ID).Updates(map[string]any{
+			"domain":         root.Domain,
+			"source":         models.CertSourceRoot,
+			"cover_wildcard": true,
+			"fingerprint":    root.Fingerprint,
+			"issuer":         root.Issuer,
+			"not_after":      root.NotAfter,
+			"status":         models.CertIssued,
+			"last_error":     "",
+			"updated_at":     stamp,
+		}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func dropLegacyUserIPIndex(db *gorm.DB) error {
 	m := db.Migrator()
 	if !m.HasTable(&models.UserIP{}) {
@@ -279,7 +359,7 @@ func sealInboundSecrets(settingsJSON, streamJSON string) (string, string, error)
 		var m map[string]any
 		if json.Unmarshal([]byte(settingsJSON), &m) == nil && m != nil {
 			changed := false
-			for _, key := range []string{"reality_private_key", "ss_password"} {
+			for _, key := range []string{"reality_private_key", "ss_password", "obfs_password"} {
 				if raw, ok := m[key].(string); ok && strings.TrimSpace(raw) != "" {
 					enc, err := secretcrypt.Seal(raw)
 					if err != nil {
@@ -364,7 +444,7 @@ func openInboundSecretsStrict(row models.Inbound) (models.Inbound, error) {
 		var m map[string]any
 		if json.Unmarshal([]byte(row.SettingsJSON), &m) == nil && m != nil {
 			changed := false
-			for _, key := range []string{"reality_private_key", "ss_password"} {
+			for _, key := range []string{"reality_private_key", "ss_password", "obfs_password"} {
 				if raw, ok := m[key].(string); ok && strings.HasPrefix(raw, secretcrypt.Prefix) {
 					plain, err := secretcrypt.Open(raw)
 					if err != nil {
@@ -425,12 +505,18 @@ func openOutboundSecretsStrict(row models.Outbound) (models.Outbound, error) {
 	if json.Unmarshal([]byte(row.SettingsJSON), &m) != nil || m == nil {
 		return row, nil
 	}
-	if pass, ok := m["password"].(string); ok && strings.HasPrefix(pass, secretcrypt.Prefix) {
-		plain, err := secretcrypt.Open(pass)
-		if err != nil {
-			return row, fmt.Errorf("decrypt outbound %s password: %w", row.ID, err)
+	changed := false
+	for _, key := range []string{"password", "obfs_password"} {
+		if raw, ok := m[key].(string); ok && strings.HasPrefix(raw, secretcrypt.Prefix) {
+			plain, err := secretcrypt.Open(raw)
+			if err != nil {
+				return row, fmt.Errorf("decrypt outbound %s %s: %w", row.ID, key, err)
+			}
+			m[key] = plain
+			changed = true
 		}
-		m["password"] = plain
+	}
+	if changed {
 		if b, err := json.Marshal(m); err == nil {
 			row.SettingsJSON = string(b)
 		}
@@ -443,7 +529,7 @@ func OpenInboundSecrets(row models.Inbound) models.Inbound {
 		var m map[string]any
 		if json.Unmarshal([]byte(row.SettingsJSON), &m) == nil && m != nil {
 			changed := false
-			for _, key := range []string{"reality_private_key", "ss_password"} {
+			for _, key := range []string{"reality_private_key", "ss_password", "obfs_password"} {
 				if raw, ok := m[key].(string); ok && strings.HasPrefix(raw, secretcrypt.Prefix) {
 					if plain, err := secretcrypt.Open(raw); err == nil {
 						m[key] = plain
@@ -498,18 +584,24 @@ func sealOutboundSecrets(settingsJSON string) (string, error) {
 	if json.Unmarshal([]byte(settingsJSON), &m) != nil || m == nil {
 		return settingsJSON, nil
 	}
-	pass, ok := m["password"].(string)
-	if !ok || strings.TrimSpace(pass) == "" {
+	changed := false
+	for _, key := range []string{"password", "obfs_password"} {
+		raw, ok := m[key].(string)
+		if !ok || strings.TrimSpace(raw) == "" {
+			continue
+		}
+		enc, err := secretcrypt.Seal(raw)
+		if err != nil {
+			return "", err
+		}
+		if enc != raw {
+			m[key] = enc
+			changed = true
+		}
+	}
+	if !changed {
 		return settingsJSON, nil
 	}
-	enc, err := secretcrypt.Seal(pass)
-	if err != nil {
-		return "", err
-	}
-	if enc == pass {
-		return settingsJSON, nil
-	}
-	m["password"] = enc
 	b, err := json.Marshal(m)
 	if err != nil {
 		return "", err
@@ -525,12 +617,18 @@ func OpenOutboundSecrets(row models.Outbound) models.Outbound {
 	if json.Unmarshal([]byte(row.SettingsJSON), &m) != nil || m == nil {
 		return row
 	}
-	if pass, ok := m["password"].(string); ok && strings.HasPrefix(pass, secretcrypt.Prefix) {
-		if plain, err := secretcrypt.Open(pass); err == nil {
-			m["password"] = plain
-			if b, err := json.Marshal(m); err == nil {
-				row.SettingsJSON = string(b)
+	changed := false
+	for _, key := range []string{"password", "obfs_password"} {
+		if raw, ok := m[key].(string); ok && strings.HasPrefix(raw, secretcrypt.Prefix) {
+			if plain, err := secretcrypt.Open(raw); err == nil {
+				m[key] = plain
+				changed = true
 			}
+		}
+	}
+	if changed {
+		if b, err := json.Marshal(m); err == nil {
+			row.SettingsJSON = string(b)
 		}
 	}
 	return row
@@ -627,6 +725,11 @@ func (s *Store) UpsertInbound(row *models.Inbound) error {
 	if strings.TrimSpace(row.Listen) == "" {
 		row.Listen = inboundcfg.ListenForStack(inboundcfg.Parse(row.SettingsJSON).Stack, "")
 	}
+	normSettings, err := inboundcfg.NormalizeHysteria2ObfsJSON(row.Protocol, row.SettingsJSON)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	row.SettingsJSON = normSettings
 	if err := s.validateUserRoutesAgainstInbound(row); err != nil {
 		return err
 	}
@@ -759,6 +862,11 @@ func (s *Store) UpsertOutbound(row *models.Outbound) error {
 	if row.Core == "" {
 		row.Core = models.CoreXray
 	}
+	normSettings, err := inboundcfg.NormalizeHysteria2ObfsJSON(row.Protocol, row.SettingsJSON)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	row.SettingsJSON = normSettings
 	s.keepCreatedAt(&models.Outbound{}, row.ID, &row.CreatedAt)
 	row.UpdatedAt = now()
 	if row.CreatedAt.IsZero() {
@@ -1025,6 +1133,11 @@ func (s *Store) UpsertUser(row *models.NodeUser) error {
 		return fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
 	row.TrafficMultiplier = normMult
+	normMode, err := models.NormalizeUserTrafficMode(row.TrafficMode)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	row.TrafficMode = normMode
 	var existingUser models.NodeUser
 	exists := s.db.Select("id", "created_at", "sort_index").First(&existingUser, "id = ?", row.ID).Error == nil
 	if exists {
@@ -1051,6 +1164,10 @@ func (s *Store) SaveUserProfile(row *models.NodeUser) error {
 }
 
 func (s *Store) SaveUserProfileWithMultiplier(row *models.NodeUser, setMultiplier bool) error {
+	return s.SaveUserProfileWithOptions(row, setMultiplier, false)
+}
+
+func (s *Store) SaveUserProfileWithOptions(row *models.NodeUser, setMultiplier, setTrafficMode bool) error {
 	if row == nil {
 		return fmt.Errorf("%w: user required", ErrInvalid)
 	}
@@ -1060,6 +1177,13 @@ func (s *Store) SaveUserProfileWithMultiplier(row *models.NodeUser, setMultiplie
 			return fmt.Errorf("%w: %v", ErrInvalid, err)
 		}
 		row.TrafficMultiplier = normMult
+	}
+	if setTrafficMode {
+		normMode, err := models.NormalizeUserTrafficMode(row.TrafficMode)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalid, err)
+		}
+		row.TrafficMode = normMode
 	}
 	if strings.TrimSpace(row.ID) == "" {
 		return s.UpsertUser(row)
@@ -1080,6 +1204,9 @@ func (s *Store) SaveUserProfileWithMultiplier(row *models.NodeUser, setMultiplie
 	}
 	if setMultiplier {
 		updates["traffic_multiplier"] = row.TrafficMultiplier
+	}
+	if setTrafficMode {
+		updates["traffic_mode"] = row.TrafficMode
 	}
 	if strings.TrimSpace(row.Kind) != "" {
 		updates["kind"] = row.Kind
@@ -1111,7 +1238,7 @@ func (s *Store) SetUserExpiryAndReset(id string, expires *time.Time, resetDay in
 	switch {
 	case resetDay < 1:
 		updates["traffic_reset_cycle"] = ""
-	case user.TrafficResetDay != resetDay:
+	case user.TrafficResetDay != resetDay || strings.TrimSpace(user.TrafficResetCycle) == "":
 		day := resetDay
 		updates["traffic_reset_cycle"] = trafficreset.FromFields(&day, "", "").CycleKey(at)
 	}
@@ -1175,12 +1302,14 @@ func (s *Store) applyUserTrafficReset(user *models.NodeUser, at time.Time) (bool
 	if err := s.db.Model(&models.NodeUser{}).Where("id = ?", user.ID).Updates(map[string]any{
 		"used_bytes":          0,
 		"traffic_reset_cycle": key,
+		"traffic_reset_gen":   gorm.Expr("traffic_reset_gen + 1"),
 		"updated_at":          at,
 	}).Error; err != nil {
 		return false, err
 	}
 	user.UsedBytes = 0
 	user.TrafficResetCycle = key
+	user.TrafficResetGen++
 	return true, nil
 }
 
@@ -1253,15 +1382,16 @@ type UserPresence struct {
 
 type UserView struct {
 	models.NodeUser
-	PlanID           string                 `json:"plan_id"`
-	PlanName         string                 `json:"plan_name"`
-	UUID             string                 `json:"uuid"`
-	InboundIDs       []string               `json:"inbound_ids"`
-	InboundNames     []string               `json:"inbound_names"`
-	AssignmentEndsAt *time.Time             `json:"assignment_ends_at"`
-	Online           bool                   `json:"online"`
-	OnlineIPs        []UserIPView           `json:"online_ips"`
-	ExtraLinks       []models.UserExtraLink `json:"extra_links"`
+	PlanID               string                 `json:"plan_id"`
+	PlanName             string                 `json:"plan_name"`
+	EffectiveTrafficMode string                 `json:"effective_traffic_mode"`
+	UUID                 string                 `json:"uuid"`
+	InboundIDs           []string               `json:"inbound_ids"`
+	InboundNames         []string               `json:"inbound_names"`
+	AssignmentEndsAt     *time.Time             `json:"assignment_ends_at"`
+	Online               bool                   `json:"online"`
+	OnlineIPs            []UserIPView           `json:"online_ips"`
+	ExtraLinks           []models.UserExtraLink `json:"extra_links"`
 }
 
 func (s *Store) ReplaceGrants(userID string, inboundIDs []string) error {
@@ -1485,16 +1615,19 @@ func (s *Store) userViews(users []models.NodeUser) ([]UserView, error) {
 				view.InboundNames = append(view.InboundNames, name)
 			}
 		}
+		planMode := ""
 		if asg, ok := latestAsg[user.ID]; ok {
 			view.PlanID = asg.PlanID
 			view.AssignmentEndsAt = asg.EndsAt
 			if plan, pok := planByID[asg.PlanID]; pok {
 				view.PlanName = plan.Name
+				planMode = plan.TrafficMode
 				if view.RateLimitBps <= 0 && (asg.EndsAt == nil || asg.EndsAt.After(at)) {
 					view.RateLimitBps = plan.RateLimitBps
 				}
 			}
 		}
+		view.EffectiveTrafficMode = models.EffectiveUserTrafficMode(user.TrafficMode, planMode)
 		view.Online = userOnline(user.LastSeenAt, at)
 		if view.Online {
 			view.OnlineIPs = concurrentUserIPs(ipsByUser[user.ID], at)
@@ -1863,6 +1996,11 @@ func (s *Store) UpsertPlan(row *models.Plan) error {
 	if row.DeviceLimit < 0 {
 		row.DeviceLimit = 0
 	}
+	normMode, err := models.NormalizePlanTrafficMode(row.TrafficMode)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	row.TrafficMode = normMode
 	row.UpdatedAt = now()
 	if row.CreatedAt.IsZero() {
 		row.CreatedAt = row.UpdatedAt

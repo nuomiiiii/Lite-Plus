@@ -7,6 +7,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"github.com/nuomiiiii/lite/nodemgt/inboundcfg"
 )
 
 func mergeExtraNodes(nodes []Node, extra []string) ([]Node, []string) {
@@ -149,6 +151,12 @@ func parseURIShare(raw string) (Node, bool) {
 		n.Password = user
 		if n.Password == "" {
 			n.Password = pass
+		}
+	}
+	if protocol == "hysteria2" {
+		if obfsType, obfsPass, err := inboundcfg.NormalizeHysteria2Obfs(protocol, firstQuery(q, "obfs"), firstQuery(q, "obfs-password", "obfs_password")); err == nil && obfsType != "" {
+			n.ObfsType = obfsType
+			n.ObfsPassword = obfsPass
 		}
 	}
 	if n.UUID == "" && n.Password == "" {

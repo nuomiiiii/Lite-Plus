@@ -887,3 +887,48 @@ func clashPassword(raw string) string {
 	}
 	return ""
 }
+
+func TestHysteria2SalamanderSubscriptionsRoundTrip(t *testing.T) {
+	assembled := AssembleWithCerts(
+		models.NodeUser{Username: "alice"},
+		[]models.Inbound{{
+			ID: "hy2-sal", NodeUUID: "n1", Name: "HY2-Sal", Protocol: "hysteria2",
+			Listen: "0.0.0.0", Port: 8443, Enabled: true,
+			SettingsJSON: `{"share_strategy":"other","public_host":"hy2.example.com","security":"tls","transport":"quic","sni":"hy2.example.com","obfs_type":"salamander","obfs_password":"sal+pw=secret"}`,
+		}},
+		[]models.Credential{{UUID: "u1", SecretMaterial: "hy2-user-pw", Enabled: true}},
+		map[string]bool{"hy2-sal": true},
+		nil,
+		nil,
+	)
+	if len(assembled) != 1 || assembled[0].ObfsType != "salamander" || assembled[0].ObfsPassword != "sal+pw=secret" {
+		t.Fatalf("assembled hy2 salamander: %+v", assembled)
+	}
+
+	clash := RenderClash(assembled, nil)
+	if !strings.Contains(clash, "obfs: salamander") || !strings.Contains(clash, `obfs-password: "sal+pw=secret"`) {
+		t.Fatalf("clash missing salamander obfs:\n%s", clash)
+	}
+
+	singJSON, err := RenderSingBox(assembled, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(singJSON, `"type": "salamander"`) || !strings.Contains(singJSON, `"password": "sal+pw=secret"`) {
+		t.Fatalf("sing-box missing salamander obfs:\n%s", singJSON)
+	}
+
+	raw, err := base64.StdEncoding.DecodeString(RenderV2RayBase64(assembled, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := strings.TrimSpace(string(raw))
+	if !strings.Contains(link, "obfs=salamander") || !strings.Contains(link, "obfs-password=sal%2Bpw%3Dsecret") {
+		t.Fatalf("hysteria2 uri missing salamander obfs: %s", link)
+	}
+
+	parsed, ok := NodeFromShareLink(link)
+	if !ok || parsed.Protocol != "hysteria2" || parsed.ObfsType != "salamander" || parsed.ObfsPassword != "sal+pw=secret" {
+		t.Fatalf("round-trip parsed=%+v ok=%v from %s", parsed, ok, link)
+	}
+}

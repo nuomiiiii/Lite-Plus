@@ -55,7 +55,19 @@ func (s *surgeVLESSProducer) Produce(proxies []substore.Proxy, outputType string
 			items = append(items, producedLine{line: line, underlying: underlying, isVLESS: true})
 			continue
 		}
-		v, err := s.inner.Produce([]substore.Proxy{p}, outputType, opts)
+		callOpts := opts
+		if strings.EqualFold(substore.GetString(p, "type"), "hysteria2") &&
+			strings.EqualFold(substore.GetString(p, "obfs"), "salamander") &&
+			substore.IsPresent(p, "obfs-password") {
+			obfsPass := substore.GetString(p, "obfs-password")
+			if strings.TrimSpace(obfsPass) == "" || strings.ContainsAny(obfsPass, "\"\\\r\n") || strings.IndexFunc(obfsPass, isUnsafeSurgeRune) >= 0 {
+				continue
+			}
+			copied := *opts
+			copied.IncludeUnsupportedProxy = true
+			callOpts = &copied
+		}
+		v, err := s.inner.Produce([]substore.Proxy{p}, outputType, callOpts)
 		if err != nil {
 			continue
 		}

@@ -148,7 +148,9 @@ type NodeUser struct {
 	ExpiresAt         *time.Time `json:"expires_at"`
 	TrafficResetDay   int        `json:"traffic_reset_day" gorm:"not null;default:0"`
 	TrafficResetCycle string     `json:"traffic_reset_cycle" gorm:"type:varchar(64)"`
+	TrafficResetGen   uint64     `json:"traffic_reset_gen" gorm:"not null;default:0"`
 	TrafficMultiplier *float64   `json:"traffic_multiplier,omitempty"`
+	TrafficMode       string     `json:"traffic_mode" gorm:"type:varchar(16);not null;default:''"`
 	RateLimitBps      int64      `json:"rate_limit_bps" gorm:"not null;default:0"`
 	DeviceLimit       int        `json:"device_limit" gorm:"not null;default:0"`
 	QuotaBytes        int64      `json:"quota_bytes" gorm:"not null;default:0"`
@@ -194,6 +196,7 @@ type Plan struct {
 	DurationDays int       `json:"duration_days" gorm:"not null;default:30"`
 	RateLimitBps int64     `json:"rate_limit_bps" gorm:"not null;default:0"`
 	DeviceLimit  int       `json:"device_limit" gorm:"not null;default:0"`
+	TrafficMode  string    `json:"traffic_mode" gorm:"type:varchar(16);not null;default:'both'"`
 	SharedPool   bool      `json:"shared_pool" gorm:"not null;default:false"`
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`

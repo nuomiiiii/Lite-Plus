@@ -72,6 +72,10 @@ func Proxies(nodes []sub.Node, extra []string) ([]substore.Proxy, []string) {
 			p["password"] = n.Password
 		case "trojan", "hysteria2", "anytls":
 			p["password"] = n.Password
+			if kind == "hysteria2" && strings.EqualFold(n.ObfsType, "salamander") && strings.TrimSpace(n.ObfsPassword) != "" {
+				p["obfs"] = "salamander"
+				p["obfs-password"] = n.ObfsPassword
+			}
 		case "tuic":
 			p["uuid"], p["password"] = n.UUID, n.Password
 		default:

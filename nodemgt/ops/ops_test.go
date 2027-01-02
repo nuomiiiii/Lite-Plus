@@ -495,3 +495,81 @@ func TestRecordUsageMultiNodeDedupAndSyncQuota(t *testing.T) {
 	require.NotEmpty(t, cmdsN2)
 	require.Equal(t, "syncQuota", cmdsN2[0].Kind)
 }
+
+func TestResetUserTrafficScopesOpIDAndDropsStaleResetGenBatches(t *testing.T) {
+	svc := testSvc(t)
+	in1 := &models.Inbound{NodeUUID: uuid.NewString(), Name: "in1", Protocol: "vless", Port: 443}
+	in2 := &models.Inbound{NodeUUID: uuid.NewString(), Name: "in2", Protocol: "vless", Port: 443}
+	require.NoError(t, svc.Store.UpsertInbound(in1))
+	require.NoError(t, svc.Store.UpsertInbound(in2))
+
+	u1 := &models.NodeUser{NodeUUID: in1.NodeUUID, Username: "alice", QuotaBytes: 1000, UsedBytes: 500}
+	u2 := &models.NodeUser{NodeUUID: in1.NodeUUID, Username: "bob", QuotaBytes: 1000, UsedBytes: 0}
+	require.NoError(t, svc.Store.UpsertUser(u1))
+	require.NoError(t, svc.Store.UpsertUser(u2))
+	require.NoError(t, svc.Store.ReplaceGrants(u1.ID, []string{in1.ID, in2.ID}))
+	require.NoError(t, svc.Store.ReplaceGrants(u2.ID, []string{in1.ID}))
+
+	require.NoError(t, svc.ResetUserTraffic(u1.ID))
+
+	got1, err := svc.Store.GetUser(u1.ID)
+	require.NoError(t, err)
+	require.Equal(t, int64(0), got1.UsedBytes)
+	require.Equal(t, uint64(1), got1.TrafficResetGen)
+
+	got2, err := svc.Store.GetUser(u2.ID)
+	require.NoError(t, err)
+	require.Equal(t, uint64(0), got2.TrafficResetGen)
+
+	for _, nodeID := range []string{in1.NodeUUID, in2.NodeUUID} {
+		cmds, err := svc.Store.PendingCommands(nodeID)
+		require.NoError(t, err)
+		require.Len(t, cmds, 1)
+		require.LessOrEqual(t, len(cmds[0].OperationID), 64)
+		require.True(t, strings.HasPrefix(cmds[0].OperationID, "traffic-reset:"+u1.ID+":"))
+	}
+
+	// Pre-reset batch (reset_gen=0 < current 1) must be ignored cleanly without re-adding traffic.
+	gen0 := uint64(0)
+	require.NoError(t, svc.RecordUsageFromNodeWithResetGen(in1.NodeUUID, u1.ID, 400, "pre-reset-batch", &gen0))
+	got1, err = svc.Store.GetUser(u1.ID)
+	require.NoError(t, err)
+	require.Equal(t, int64(0), got1.UsedBytes)
+
+	// Post-reset batch (reset_gen=1 == current 1) must be counted normally.
+	gen1 := uint64(1)
+	require.NoError(t, svc.RecordUsageFromNodeWithResetGen(in1.NodeUUID, u1.ID, 120, "post-reset-batch", &gen1))
+	got1, err = svc.Store.GetUser(u1.ID)
+	require.NoError(t, err)
+	require.Equal(t, int64(120), got1.UsedBytes)
+
+	// Static inbound account usage must be ignored cleanly without error.
+	require.NoError(t, svc.RecordUsageFromNode(in1.NodeUUID, "socks-acct:"+in1.ID+":static", 999, "static-b1"))
+	require.NoError(t, svc.RecordUsageFromNode(in1.NodeUUID, "http-acct:"+in1.ID+":static", 999, "static-b2"))
+}
+
+func TestModifyRenewAndApplyPlanDoNotOverwriteUsedBytes(t *testing.T) {
+	svc := testSvc(t)
+	user := &models.NodeUser{NodeUUID: "n1", Username: "conc", QuotaBytes: 1000, UsedBytes: 0}
+	require.NoError(t, svc.Store.UpsertUser(user))
+	plan := &models.Plan{Name: "p1", TrafficBytes: 1000, DurationDays: 30}
+	require.NoError(t, svc.Store.UpsertPlan(plan))
+	now := time.Date(2026, 10, 19, 0, 0, 0, 0, time.UTC)
+	_, err := svc.Assign("admin", user.ID, plan.ID, "op-init", now)
+	require.NoError(t, err)
+	require.NoError(t, svc.RecordUsageFromNode("n1", user.ID, 300, "b1"))
+
+	q := int64(2000)
+	require.NoError(t, svc.Modify("admin", user.ID, "op-mod", &q, nil, nil, nil))
+	_, err = svc.Renew("admin", user.ID, "op-ren", now)
+	require.NoError(t, err)
+	plan.TrafficBytes = 3000
+	require.NoError(t, svc.Store.UpsertPlan(plan))
+	_, err = svc.ApplyPlanToAssignees("admin", plan.ID, "op-plan", now, 30)
+	require.NoError(t, err)
+
+	got, err := svc.Store.GetUser(user.ID)
+	require.NoError(t, err)
+	require.Equal(t, int64(300), got.UsedBytes)
+	require.Equal(t, int64(3000), got.QuotaBytes)
+}

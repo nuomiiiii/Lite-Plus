@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"strings"
 )
 
@@ -36,6 +37,8 @@ type Settings struct {
 	SSMethod           string `json:"ss_method,omitempty"`
 	SSPassword         string `json:"ss_password,omitempty"`
 	SSNetwork          string `json:"ss_network,omitempty"`
+	ObfsType           string `json:"obfs_type,omitempty"`
+	ObfsPassword       string `json:"obfs_password,omitempty"`
 	UDPFragment        *bool  `json:"udp_fragment,omitempty"`
 	Accounts           []ProxyAccount `json:"accounts,omitempty"`
 	AllowTransparent   bool           `json:"allow_transparent,omitempty"`
@@ -229,6 +232,78 @@ func NormalizeSSNetwork(raw string) string {
 	default:
 		return "tcp,udp"
 	}
+}
+
+func NormalizeHysteria2Obfs(protocol, obfsType, obfsPassword string) (string, string, error) {
+	if !strings.EqualFold(strings.TrimSpace(protocol), "hysteria2") {
+		return "", "", nil
+	}
+	obfsType = strings.ToLower(strings.TrimSpace(obfsType))
+	obfsPassword = strings.TrimSpace(obfsPassword)
+	if obfsType == "" || obfsType == "none" {
+		return "", "", nil
+	}
+	if obfsType != "salamander" {
+		return "", "", fmt.Errorf("invalid_obfs_type")
+	}
+	if obfsPassword == "" {
+		return "", "", fmt.Errorf("obfs_password_required")
+	}
+	if len(obfsPassword) > 256 {
+		return "", "", fmt.Errorf("invalid_obfs_password")
+	}
+	for _, r := range obfsPassword {
+		if r < 0x20 || r == 0x7f {
+			return "", "", fmt.Errorf("invalid_obfs_password")
+		}
+	}
+	return "salamander", obfsPassword, nil
+}
+
+func NormalizeHysteria2ObfsJSON(protocol, settingsJSON string) (string, error) {
+	if strings.TrimSpace(settingsJSON) == "" {
+		return settingsJSON, nil
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(settingsJSON), &m) != nil || m == nil {
+		return settingsJSON, nil
+	}
+	rawType, hasType := m["obfs_type"]
+	rawPass, hasPass := m["obfs_password"]
+	if !hasType && !hasPass {
+		return settingsJSON, nil
+	}
+	var obfsType, obfsPassword string
+	if rawType != nil {
+		s, ok := rawType.(string)
+		if !ok {
+			return "", fmt.Errorf("invalid_obfs_type")
+		}
+		obfsType = s
+	}
+	if rawPass != nil {
+		s, ok := rawPass.(string)
+		if !ok {
+			return "", fmt.Errorf("invalid_obfs_password")
+		}
+		obfsPassword = s
+	}
+	normType, normPass, err := NormalizeHysteria2Obfs(protocol, obfsType, obfsPassword)
+	if err != nil {
+		return "", err
+	}
+	if normType == "" {
+		delete(m, "obfs_type")
+		delete(m, "obfs_password")
+	} else {
+		m["obfs_type"] = normType
+		m["obfs_password"] = normPass
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }
 
 func InboundListensUDP(protocol string, s Settings) bool {

@@ -2,6 +2,7 @@ package ops
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -39,43 +40,48 @@ func (s *Service) Assign(actor, userID, planID, operationID string, now time.Tim
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return nil, err
 	}
-	user, err := s.Store.GetUser(userID)
-	if err != nil {
-		return nil, err
-	}
-	plan, err := s.Store.GetPlan(planID)
-	if err != nil {
-		return nil, err
-	}
-	ends := now.Add(time.Duration(plan.DurationDays) * 24 * time.Hour)
-	asg := &models.Assignment{
-		UserID:       user.ID,
-		PlanID:       plan.ID,
-		StartsAt:     now,
-		EndsAt:       &ends,
-		TrafficBytes: plan.TrafficBytes,
-		RateLimitBps: plan.RateLimitBps,
-		DeviceLimit:  plan.DeviceLimit,
-		OperationID:  operationID,
-	}
-	existing, err := s.Store.ListAssignments(user.ID)
-	if err != nil {
-		return nil, err
-	}
-	wasDisabled := user.Status == models.UserDisabled
-	user.QuotaBytes = plan.TrafficBytes
-	user.RateLimitBps = plan.RateLimitBps
-	user.DeviceLimit = plan.DeviceLimit
-	user.ExpiresAt = &ends
-	if len(existing) == 0 {
-		user.UsedBytes = 0
-	}
-	if !wasDisabled {
-		user.Status = models.UserActive
-	}
-	err = s.Store.DB().Transaction(func(tx *gorm.DB) error {
+	var asg *models.Assignment
+	var targetUserID string
+	err := s.Store.DB().Transaction(func(tx *gorm.DB) error {
 		inner := store.New(tx)
-		if err := inner.UpsertUser(user); err != nil {
+		user, err := inner.GetUser(userID)
+		if err != nil {
+			return err
+		}
+		plan, err := inner.GetPlan(planID)
+		if err != nil {
+			return err
+		}
+		existing, err := inner.ListAssignments(user.ID)
+		if err != nil {
+			return err
+		}
+		ends := now.Add(time.Duration(plan.DurationDays) * 24 * time.Hour)
+		asg = &models.Assignment{
+			UserID:       user.ID,
+			PlanID:       plan.ID,
+			StartsAt:     now,
+			EndsAt:       &ends,
+			TrafficBytes: plan.TrafficBytes,
+			RateLimitBps: plan.RateLimitBps,
+			DeviceLimit:  plan.DeviceLimit,
+			OperationID:  operationID,
+		}
+		updates := map[string]any{
+			"quota_bytes":    plan.TrafficBytes,
+			"rate_limit_bps": plan.RateLimitBps,
+			"device_limit":   plan.DeviceLimit,
+			"expires_at":     &ends,
+			"updated_at":     time.Now().UTC(),
+		}
+		if len(existing) == 0 {
+			updates["used_bytes"] = int64(0)
+			updates["traffic_reset_gen"] = gorm.Expr("traffic_reset_gen + 1")
+		}
+		if user.Status != models.UserDisabled {
+			updates["status"] = models.UserActive
+		}
+		if err := tx.Model(&models.NodeUser{}).Where("id = ?", user.ID).Updates(updates).Error; err != nil {
 			return err
 		}
 		if err := inner.SaveAssignment(asg); err != nil {
@@ -84,12 +90,13 @@ func (s *Service) Assign(actor, userID, planID, operationID string, now time.Tim
 		if err := inner.AddLedger(user.ID, "assign", operationID+"-grant", plan.TrafficBytes); err != nil && !errors.Is(err, store.ErrConflict) {
 			return err
 		}
+		targetUserID = user.ID
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	if err := enqueueUserSync(s.Store, user.ID, "applyConfig", operationID); err != nil {
+	if err := enqueueUserSync(s.Store, targetUserID, "applyConfig", operationID); err != nil {
 		return nil, err
 	}
 	return asg, nil
@@ -122,10 +129,6 @@ func (s *Service) ApplyPlanToAssignees(actor, planID, operationID string, now ti
 		if asg.PlanID != plan.ID {
 			continue
 		}
-		user, err := s.Store.GetUser(userID)
-		if err != nil {
-			return affected, err
-		}
 		next := asg
 		next.TrafficBytes = plan.TrafficBytes
 		next.RateLimitBps = plan.RateLimitBps
@@ -134,31 +137,37 @@ func (s *Service) ApplyPlanToAssignees(actor, planID, operationID string, now ti
 			ends := next.EndsAt.Add(time.Duration(plan.DurationDays-prevDurationDays) * 24 * time.Hour)
 			next.EndsAt = &ends
 		}
-		user.QuotaBytes = plan.TrafficBytes
-		user.RateLimitBps = plan.RateLimitBps
-		user.DeviceLimit = plan.DeviceLimit
-		if next.EndsAt != nil {
-			ends := *next.EndsAt
-			user.ExpiresAt = &ends
-		}
 		op := ensureOpID("")
 		if strings.TrimSpace(operationID) != "" {
-			op = ensureOpID(operationID + "-" + user.ID)
+			op = ensureOpID(operationID + "-" + userID)
 		}
 		err = s.Store.DB().Transaction(func(tx *gorm.DB) error {
 			inner := store.New(tx)
-			if err := inner.UpsertUser(user); err != nil {
+			if _, err := inner.GetUser(userID); err != nil {
+				return err
+			}
+			updates := map[string]any{
+				"quota_bytes":    plan.TrafficBytes,
+				"rate_limit_bps": plan.RateLimitBps,
+				"device_limit":   plan.DeviceLimit,
+				"updated_at":     time.Now().UTC(),
+			}
+			if next.EndsAt != nil {
+				ends := *next.EndsAt
+				updates["expires_at"] = &ends
+			}
+			if err := tx.Model(&models.NodeUser{}).Where("id = ?", userID).Updates(updates).Error; err != nil {
 				return err
 			}
 			if err := inner.SaveAssignment(&next); err != nil {
 				return err
 			}
-			return enqueueUserSync(inner, user.ID, "applyConfig", op)
+			return enqueueUserSync(inner, userID, "applyConfig", op)
 		})
 		if err != nil {
 			return affected, err
 		}
-		affected = append(affected, user.ID)
+		affected = append(affected, userID)
 	}
 	return affected, nil
 }
@@ -225,44 +234,48 @@ func (s *Service) Renew(actor, userID, operationID string, now time.Time) (*mode
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return nil, err
 	}
-	list, err := s.Store.ListAssignments(userID)
-	if err != nil {
-		return nil, err
-	}
-	if len(list) == 0 {
-		return nil, fmt.Errorf("%w: no assignment", store.ErrInvalid)
-	}
-	latest := list[0]
-	plan, err := s.Store.GetPlan(latest.PlanID)
-	if err != nil {
-		return nil, err
-	}
-	base := now
-	if latest.EndsAt != nil && latest.EndsAt.After(now) {
-		base = *latest.EndsAt
-	}
-	ends := base.Add(time.Duration(plan.DurationDays) * 24 * time.Hour)
-	asg := &models.Assignment{
-		UserID:       userID,
-		PlanID:       plan.ID,
-		StartsAt:     now,
-		EndsAt:       &ends,
-		TrafficBytes: plan.TrafficBytes,
-		RateLimitBps: plan.RateLimitBps,
-		DeviceLimit:  plan.DeviceLimit,
-		OperationID:  operationID,
-	}
-	user, err := s.Store.GetUser(userID)
-	if err != nil {
-		return nil, err
-	}
-	user.ExpiresAt = &ends
-	if user.Status == models.UserExpired {
-		user.Status = models.UserActive
-	}
-	err = s.Store.DB().Transaction(func(tx *gorm.DB) error {
+	var asg *models.Assignment
+	err := s.Store.DB().Transaction(func(tx *gorm.DB) error {
 		inner := store.New(tx)
-		if err := inner.UpsertUser(user); err != nil {
+		list, err := inner.ListAssignments(userID)
+		if err != nil {
+			return err
+		}
+		if len(list) == 0 {
+			return fmt.Errorf("%w: no assignment", store.ErrInvalid)
+		}
+		latest := list[0]
+		plan, err := inner.GetPlan(latest.PlanID)
+		if err != nil {
+			return err
+		}
+		user, err := inner.GetUser(userID)
+		if err != nil {
+			return err
+		}
+		base := now
+		if latest.EndsAt != nil && latest.EndsAt.After(now) {
+			base = *latest.EndsAt
+		}
+		ends := base.Add(time.Duration(plan.DurationDays) * 24 * time.Hour)
+		asg = &models.Assignment{
+			UserID:       userID,
+			PlanID:       plan.ID,
+			StartsAt:     now,
+			EndsAt:       &ends,
+			TrafficBytes: plan.TrafficBytes,
+			RateLimitBps: plan.RateLimitBps,
+			DeviceLimit:  plan.DeviceLimit,
+			OperationID:  operationID,
+		}
+		updates := map[string]any{
+			"expires_at": &ends,
+			"updated_at": time.Now().UTC(),
+		}
+		if user.Status == models.UserExpired {
+			updates["status"] = models.UserActive
+		}
+		if err := tx.Model(&models.NodeUser{}).Where("id = ?", user.ID).Updates(updates).Error; err != nil {
 			return err
 		}
 		if err := inner.SaveAssignment(asg); err != nil {
@@ -297,29 +310,38 @@ func (s *Service) Topup(actor, userID, operationID string, extraBytes int64) err
 }
 
 func (s *Service) Modify(actor, userID, operationID string, quota *int64, rate *int64, devices *int, expires *time.Time) error {
-	user, err := s.Store.GetUser(userID)
-	if err != nil {
-		return err
+	if quota != nil && *quota < 0 {
+		return fmt.Errorf("%w: quota_bytes must be >= 0", store.ErrInvalid)
+	}
+	if rate != nil && *rate < 0 {
+		return fmt.Errorf("%w: rate_limit_bps must be >= 0", store.ErrInvalid)
+	}
+	if devices != nil && *devices < 0 {
+		return fmt.Errorf("%w: device_limit must be >= 0", store.ErrInvalid)
+	}
+	updates := map[string]any{
+		"updated_at": time.Now().UTC(),
 	}
 	if quota != nil {
-		user.QuotaBytes = *quota
+		updates["quota_bytes"] = *quota
 	}
 	if rate != nil {
-		user.RateLimitBps = *rate
+		updates["rate_limit_bps"] = *rate
 	}
 	if devices != nil {
-		if *devices < 0 {
-			return fmt.Errorf("%w: device_limit must be >= 0", store.ErrInvalid)
-		}
-		user.DeviceLimit = *devices
+		updates["device_limit"] = *devices
 	}
 	if expires != nil {
-		user.ExpiresAt = expires
+		updates["expires_at"] = expires
 	}
-	if err := s.Store.UpsertUser(user); err != nil {
-		return err
+	res := s.Store.DB().Model(&models.NodeUser{}).Where("id = ?", userID).Updates(updates)
+	if res.Error != nil {
+		return res.Error
 	}
-	return enqueueUserSync(s.Store, user.ID, "applyConfig", ensureOpID(operationID))
+	if res.RowsAffected == 0 {
+		return store.ErrNotFound
+	}
+	return enqueueUserSync(s.Store, userID, "applyConfig", ensureOpID(operationID))
 }
 
 func (s *Service) Disable(_, userID, operationID string) error {
@@ -364,8 +386,19 @@ func usageDecile(used, quota int64) int64 {
 	return int64(q)
 }
 
+func isStaticInboundAccountID(userID string) bool {
+	return strings.HasPrefix(userID, "socks-acct:") || strings.HasPrefix(userID, "http-acct:")
+}
+
 func (s *Service) RecordUsageFromNode(nodeUUID, userID string, bytes int64, batchID string) error {
+	return s.RecordUsageFromNodeWithResetGen(nodeUUID, userID, bytes, batchID, nil)
+}
+
+func (s *Service) RecordUsageFromNodeWithResetGen(nodeUUID, userID string, bytes int64, batchID string, resetGen *uint64) error {
 	if bytes <= 0 {
+		return nil
+	}
+	if isStaticInboundAccountID(strings.TrimSpace(userID)) {
 		return nil
 	}
 	if bytes > maxUsageBatchBytes {
@@ -402,6 +435,12 @@ func (s *Service) RecordUsageFromNode(nodeUUID, userID string, bytes int64, batc
 
 		dedupOp := store.UsageDedupOpID(nodeUUID, batchID, userID)
 		if strings.TrimSpace(nodeUUID) != "" && before.LastUsageOp == dedupOp {
+			return nil
+		}
+		// Drop batches captured before the user's latest traffic reset so
+		// in-flight or offline-replayed pre-reset traffic cannot bounce back
+		// after a reset without writing empty dedup rows to the quota ledger.
+		if resetGen != nil && *resetGen < before.TrafficResetGen {
 			return nil
 		}
 		nodeMult := inner.NodeTrafficMultiplier(nodeUUID)
@@ -517,8 +556,9 @@ func (s *Service) ResetUserTraffic(userID string) error {
 			return fmt.Errorf("%w: relay user", store.ErrInvalid)
 		}
 		res := tx.Model(&models.NodeUser{}).Where("id = ?", user.ID).Updates(map[string]any{
-			"used_bytes": int64(0),
-			"updated_at": time.Now().UTC(),
+			"used_bytes":        int64(0),
+			"traffic_reset_gen": gorm.Expr("traffic_reset_gen + 1"),
+			"updated_at":        time.Now().UTC(),
 		})
 		if res.Error != nil {
 			return res.Error
@@ -526,7 +566,7 @@ func (s *Service) ResetUserTraffic(userID string) error {
 		if res.RowsAffected == 0 {
 			return store.ErrNotFound
 		}
-		op, err := newManualTrafficResetOpID()
+		op, err := newManualTrafficResetOpID(user.ID)
 		if err != nil {
 			return err
 		}
@@ -545,14 +585,15 @@ func (s *Service) ResetUserTraffic(userID string) error {
 	return nil
 }
 
-func newManualTrafficResetOpID() (string, error) {
-	var buf [4]byte
+func newManualTrafficResetOpID(userID string) (string, error) {
+	var buf [3]byte
 	if _, err := rand.Read(buf[:]); err != nil {
 		return "", err
 	}
-	// "traffic-reset:" + 8 hex is 22 characters. A later node suffix of
-	// "-" plus a 36-character node id still fits the 64-character operation id.
-	return "traffic-reset:" + hex.EncodeToString(buf[:]), nil
+	// Scope the reset op ID to the target user ("traffic-reset:<userID>:<6hex>",
+	// 57 chars for a UUID) so older agents do not wipe other zero-usage users on
+	// the same node, while still leaving room within 64 chars for multi-node suffixes.
+	return "traffic-reset:" + strings.TrimSpace(userID) + ":" + hex.EncodeToString(buf[:]), nil
 }
 
 func (s *Service) SyncDueTrafficResets(at time.Time) ([]string, error) {
@@ -610,6 +651,35 @@ func trafficResetOpID(userID, cycle string) string {
 	return "traffic-reset:" + userID + ":" + cycle
 }
 
+func nodeScopedOpID(operationID, nodeUUID string, index int) string {
+	if index == 0 {
+		return operationID
+	}
+	candidate := operationID + "-" + nodeUUID
+	if len(candidate) <= 64 {
+		return candidate
+	}
+	sum := sha256.Sum256([]byte(operationID + ":" + nodeUUID))
+	suffix := hex.EncodeToString(sum[:6]) // 12 hex chars
+	if strings.HasPrefix(operationID, "traffic-reset:") {
+		rest := strings.TrimPrefix(operationID, "traffic-reset:")
+		if targetUser, _, hasColon := strings.Cut(rest, ":"); hasColon {
+			prefix := "traffic-reset:" + targetUser + ":"
+			if len(prefix)+len(suffix) <= 64 {
+				return prefix + suffix
+			}
+		}
+	}
+	maxPrefix := 64 - 1 - len(suffix)
+	if maxPrefix < 0 {
+		return suffix
+	}
+	if len(operationID) > maxPrefix {
+		return operationID[:maxPrefix] + "-" + suffix
+	}
+	return operationID + "-" + suffix
+}
+
 func enqueueUserSync(st *store.Store, userID, kind, operationID string) error {
 	nodes, err := st.NodeIDsForUser(userID)
 	if err != nil {
@@ -620,10 +690,7 @@ func enqueueUserSync(st *store.Store, userID, kind, operationID string) error {
 		if nodeUUID == "" {
 			continue
 		}
-		op := operationID
-		if i > 0 {
-			op = operationID + "-" + nodeUUID
-		}
+		op := nodeScopedOpID(operationID, nodeUUID, i)
 		var payload []byte
 		if kind == "revokeUser" {
 			payload, err = json.Marshal(map[string]any{"user_ids": []string{userID}})

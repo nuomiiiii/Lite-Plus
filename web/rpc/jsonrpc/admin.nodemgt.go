@@ -325,6 +325,8 @@ type inboundUpsertParams struct {
 	TCPHeader          string                    `json:"tcp_header"`
 	TCPHost            string                    `json:"tcp_host"`
 	SSMethod           string                    `json:"ss_method"`
+	ObfsType           string                    `json:"obfs_type"`
+	ObfsPassword       string                    `json:"obfs_password"`
 	UDPFragment        *bool                     `json:"udp_fragment"`
 	Accounts           []inboundcfg.ProxyAccount `json:"accounts"`
 	AllowTransparent   *bool                     `json:"allow_transparent"`
@@ -461,7 +463,14 @@ func nodemgtInboundUpsert(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 			if strings.TrimSpace(p.RealityShortID) == "" {
 				p.RealityShortID = oldCfg.RealityShortID
 			}
+			if strings.TrimSpace(p.ObfsPassword) == maskedSecretPlaceholder {
+				p.ObfsPassword = oldCfg.ObfsPassword
+			}
 		}
+	}
+	obfsType, obfsPassword, obfsErr := inboundcfg.NormalizeHysteria2Obfs(p.Protocol, p.ObfsType, p.ObfsPassword)
+	if obfsErr != nil {
+		return nil, rpc.MakeError(rpc.InvalidParams, obfsErr.Error(), nil)
 	}
 	if p.Security == "reality" {
 		if err := fillRealityInboundDefaults(&p); err != nil {
@@ -542,6 +551,8 @@ func nodemgtInboundUpsert(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 		TCPHost:            p.TCPHost,
 		SSMethod:           p.SSMethod,
 		SSPassword:         ssPassword,
+		ObfsType:           obfsType,
+		ObfsPassword:       obfsPassword,
 		UDPFragment:        p.UDPFragment,
 		Fingerprint:        p.Fingerprint,
 		SpiderX:            p.SpiderX,
@@ -746,6 +757,8 @@ func inboundViewWithLinked(row models.Inbound, fwLinked bool) map[string]any {
 		"tcp_host":             s.TCPHost,
 		"ss_method":            s.SSMethod,
 		"ss_password":          s.SSPassword,
+		"obfs_type":            s.ObfsType,
+		"obfs_password":        s.ObfsPassword,
 		"accounts":             s.Accounts,
 		"allow_transparent":    s.AllowTransparent,
 		"fingerprint":          s.Fingerprint,
@@ -904,6 +917,8 @@ func outboundView(row models.Outbound) map[string]any {
 		GRPCService      string `json:"grpc_service"`
 		SSMethod         string `json:"ss_method"`
 		SSNetwork        string `json:"ss_network"`
+		ObfsType         string `json:"obfs_type"`
+		ObfsPassword     string `json:"obfs_password"`
 		ViaOutbound      string `json:"via_outbound"`
 		RealityPublicKey string `json:"reality_public_key"`
 		RealityShortID   string `json:"reality_short_id"`
@@ -943,6 +958,8 @@ func outboundView(row models.Outbound) map[string]any {
 		"ws_host":            s.WSHost,
 		"grpc_service":       s.GRPCService,
 		"ss_method":          s.SSMethod,
+		"obfs_type":          s.ObfsType,
+		"obfs_password":      s.ObfsPassword,
 		"via_outbound":       s.ViaOutbound,
 		"reality_public_key": s.RealityPublicKey,
 		"reality_short_id":   s.RealityShortID,
@@ -976,6 +993,8 @@ func nodemgtOutboundUpsert(ctx context.Context, req *rpc.JsonRpcRequest) (any, *
 		WSHost           string `json:"ws_host"`
 		GRPCService      string `json:"grpc_service"`
 		SSMethod         string `json:"ss_method"`
+		ObfsType         string `json:"obfs_type"`
+		ObfsPassword     string `json:"obfs_password"`
 		ViaOutbound      string `json:"via_outbound"`
 		RealityPublicKey string `json:"reality_public_key"`
 		RealityShortID   string `json:"reality_short_id"`
@@ -1004,20 +1023,26 @@ func nodemgtOutboundUpsert(ctx context.Context, req *rpc.JsonRpcRequest) (any, *
 		}
 	}
 	st := nodemgtST()
-	if strings.TrimSpace(p.Password) == maskedSecretPlaceholder {
+	if strings.TrimSpace(p.Password) == maskedSecretPlaceholder || strings.TrimSpace(p.ObfsPassword) == maskedSecretPlaceholder {
+		var old struct {
+			Password     string `json:"password"`
+			ObfsPassword string `json:"obfs_password"`
+		}
 		if strings.TrimSpace(p.ID) != "" {
 			if existing, err := st.GetOutbound(p.ID); err == nil && existing != nil {
-				var old struct {
-					Password string `json:"password"`
-				}
 				_ = json.Unmarshal([]byte(existing.SettingsJSON), &old)
-				p.Password = old.Password
-			} else {
-				p.Password = ""
 			}
-		} else {
-			p.Password = ""
 		}
+		if strings.TrimSpace(p.Password) == maskedSecretPlaceholder {
+			p.Password = old.Password
+		}
+		if strings.TrimSpace(p.ObfsPassword) == maskedSecretPlaceholder {
+			p.ObfsPassword = old.ObfsPassword
+		}
+	}
+	obfsType, obfsPassword, obfsErr := inboundcfg.NormalizeHysteria2Obfs(p.Protocol, p.ObfsType, p.ObfsPassword)
+	if obfsErr != nil {
+		return nil, rpc.MakeError(rpc.InvalidParams, obfsErr.Error(), nil)
 	}
 	cfgMap := map[string]any{
 		"address":            p.Address,
@@ -1049,6 +1074,10 @@ func nodemgtOutboundUpsert(ctx context.Context, req *rpc.JsonRpcRequest) (any, *
 		cfgMap["ss_method"] = method
 		cfgMap["ss_network"] = inboundcfg.NormalizeSSNetwork(p.Transport)
 		cfgMap["transport"] = "tcp"
+	}
+	if obfsType != "" {
+		cfgMap["obfs_type"] = obfsType
+		cfgMap["obfs_password"] = obfsPassword
 	}
 	cfg, _ := json.Marshal(cfgMap)
 	p.SettingsJSON = string(cfg)
@@ -1333,6 +1362,21 @@ func parseOptionalJSONFloat(raw json.RawMessage) (*float64, bool, error) {
 	return &v, true, nil
 }
 
+func parseOptionalJSONString(raw json.RawMessage) (string, bool, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return "", false, nil
+	}
+	if trimmed == "null" {
+		return "", true, nil
+	}
+	var v string
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return "", false, err
+	}
+	return v, true, nil
+}
+
 func nodemgtUserReorder(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	var p struct {
 		IDs []string `json:"ids"`
@@ -1363,6 +1407,7 @@ func nodemgtUserUpsert(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 		models.NodeUser
 		ExpiresAt         json.RawMessage         `json:"expires_at"`
 		TrafficMultiplier json.RawMessage         `json:"traffic_multiplier"`
+		TrafficMode       json.RawMessage         `json:"traffic_mode"`
 		InboundIDs        []string                `json:"inbound_ids"`
 		PlanID            string                  `json:"plan_id"`
 		ExtraLinks        *[]models.UserExtraLink `json:"extra_links"`
@@ -1384,6 +1429,17 @@ func nodemgtUserUpsert(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	}
 	if multSet {
 		p.NodeUser.TrafficMultiplier = rawMult
+	}
+	rawMode, modeSet, err := parseOptionalJSONString(p.TrafficMode)
+	if err != nil {
+		return nil, rpc.MakeError(rpc.InvalidParams, "invalid traffic_mode", nil)
+	}
+	if modeSet {
+		normMode, err := models.NormalizeUserTrafficMode(rawMode)
+		if err != nil {
+			return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
+		}
+		p.NodeUser.TrafficMode = normMode
 	}
 	db := dbcore.GetDBInstance()
 	readSt := nodemgtST()
@@ -1418,7 +1474,7 @@ func nodemgtUserUpsert(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 				p.RateLimitBps = plan.RateLimitBps
 			}
 		}
-		if err := st.SaveUserProfileWithMultiplier(&p.NodeUser, multSet); err != nil {
+		if err := st.SaveUserProfileWithOptions(&p.NodeUser, multSet, modeSet); err != nil {
 			return err
 		}
 		if err := st.ReplaceGrants(p.ID, p.InboundIDs); err != nil {
@@ -1665,16 +1721,34 @@ func nodemgtPlanList(_ context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRp
 }
 
 func nodemgtPlanUpsert(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
-	var row models.Plan
-	if err := req.BindParams(&row); err != nil {
+	var p struct {
+		models.Plan
+		TrafficMode json.RawMessage `json:"traffic_mode"`
+	}
+	if err := req.BindParams(&p); err != nil {
 		return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
 	}
+	rawMode, modeSet, err := parseOptionalJSONString(p.TrafficMode)
+	if err != nil {
+		return nil, rpc.MakeError(rpc.InvalidParams, "invalid traffic_mode", nil)
+	}
+	row := p.Plan
 	st := nodemgtST()
 	prevDuration := 0
 	if strings.TrimSpace(row.ID) != "" {
 		if existing, err := st.GetPlan(row.ID); err == nil && existing != nil {
 			prevDuration = existing.DurationDays
+			if !modeSet {
+				row.TrafficMode = existing.TrafficMode
+			}
 		}
+	}
+	if modeSet {
+		normMode, err := models.NormalizePlanTrafficMode(rawMode)
+		if err != nil {
+			return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
+		}
+		row.TrafficMode = normMode
 	}
 	if err := st.UpsertPlan(&row); err != nil {
 		return nil, nodemgtErr(err)
@@ -2437,7 +2511,7 @@ func nodemgtDiagStatus(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.Js
 		"pending_commands": pendingViews,
 		"commands":         commands,
 		"cores":            []string{models.CoreXray, models.CoreSingBox},
-		"xray_version":     "v26.6.27",
+		"xray_version":     "Lite-Plus v27.1.2",
 		"singbox_version":  "v1.14.13",
 	}, nil
 }

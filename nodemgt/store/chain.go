@@ -1464,6 +1464,12 @@ func (s *Store) outboundSettingsFromLanding(chainID string, landing *models.Inbo
 		item["ss_network"] = inboundcfg.EffectiveSSNetwork(cfg)
 		item["transport"] = "tcp"
 	}
+	if strings.EqualFold(landing.Protocol, "hysteria2") {
+		if obfsType, obfsPassword, err := inboundcfg.NormalizeHysteria2Obfs(landing.Protocol, cfg.ObfsType, cfg.ObfsPassword); err == nil && obfsType != "" {
+			item["obfs_type"] = obfsType
+			item["obfs_password"] = obfsPassword
+		}
+	}
 	raw, err := json.Marshal(item)
 	if err != nil {
 		return "", err

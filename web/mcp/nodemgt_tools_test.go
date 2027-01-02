@@ -451,3 +451,125 @@ func TestMCPNodemgtRedactsSecretsAndPayloads(t *testing.T) {
 		t.Fatalf("control command payload_json must not be exposed to MCP: %+v", deliveries[0])
 	}
 }
+
+func TestMCPNodemgtRedactsAndPreservesHysteria2ObfsPassword(t *testing.T) {
+	dsn := fmt.Sprintf("file:mcp-nodemgt-obfs-%d?mode=memory&cache=shared", time.Now().UnixNano())
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AutoMigrate(
+		&nmmodels.Inbound{},
+		&nmmodels.ForwardChain{},
+		&nmmodels.ForwardLanding{},
+		&nmmodels.ForwardLink{},
+		&nmmodels.Outbound{},
+		&nmmodels.Route{},
+		&nmmodels.Subscription{},
+		&nmmodels.NodeUser{},
+		&nmmodels.Credential{},
+		&nmmodels.Grant{},
+		&nmmodels.Assignment{},
+		&nmmodels.UserIP{},
+		&nmmodels.UserExtraLink{},
+		&nmmodels.Plan{},
+		&nmmodels.Certificate{},
+		&nmmodels.ControlCommand{},
+	); err != nil {
+		t.Fatal(err)
+	}
+	prevDB := mcpNodemgtDB
+	mcpNodemgtDB = func() *gorm.DB { return db }
+	t.Cleanup(func() { mcpNodemgtDB = prevDB })
+	prevLog := mcpNodemgtLogFn
+	mcpNodemgtLogFn = nil
+	t.Cleanup(func() { mcpNodemgtLogFn = prevLog })
+	prevLookup := lookupAuthorizedNode
+	lookupAuthorizedNode = func(_ models.MCPLease, uuid string) (models.Client, error) {
+		return models.Client{UUID: uuid}, nil
+	}
+	t.Cleanup(func() { lookupAuthorizedNode = prevLookup })
+
+	st := store.New(db)
+	allLease := models.MCPLease{ID: "lease-all", AllNodes: true}
+
+	inRes, err := callNodemgtTool(nil, allLease, "nodemgt_inbounds", map[string]any{
+		"action":        "upsert",
+		"node_uuid":     "node-a",
+		"core":          nmmodels.CoreSingBox,
+		"name":          "hy2-obfs",
+		"protocol":      "hysteria2",
+		"port":          8443,
+		"settings_json": `{"transport":"quic","security":"tls","obfs_type":"salamander","obfs_password":"top-secret-obfs-in"}`,
+	})
+	if err != nil {
+		t.Fatalf("upsert hy2 inbound: %v", err)
+	}
+	inRow := inRes.(gin.H)["inbound"].(nmmodels.Inbound)
+	if strings.Contains(inRow.SettingsJSON, "top-secret-obfs-in") || !strings.Contains(inRow.SettingsJSON, mcpMaskedSecret) {
+		t.Fatalf("inbound obfs_password must be redacted in MCP response: %s", inRow.SettingsJSON)
+	}
+
+	// Updating with the masked placeholder must preserve the real secret in DB.
+	if _, err := callNodemgtTool(nil, allLease, "nodemgt_inbounds", map[string]any{
+		"action":        "upsert",
+		"id":            inRow.ID,
+		"node_uuid":     "node-a",
+		"name":          "hy2-obfs-renamed",
+		"settings_json": `{"transport":"quic","security":"tls","obfs_type":"salamander","obfs_password":"********"}`,
+	}); err != nil {
+		t.Fatalf("update hy2 inbound with masked obfs_password: %v", err)
+	}
+	gotIn, err := st.GetInbound(inRow.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(gotIn.SettingsJSON, `"obfs_password":"top-secret-obfs-in"`) {
+		t.Fatalf("expected preserved obfs_password, got %s", gotIn.SettingsJSON)
+	}
+
+	// Outbound redaction & preservation.
+	outRes, err := callNodemgtTool(nil, allLease, "nodemgt_outbounds", map[string]any{
+		"action":        "upsert",
+		"node_uuid":     "node-a",
+		"core":          nmmodels.CoreSingBox,
+		"name":          "hy2-out-obfs",
+		"protocol":      "hysteria2",
+		"settings_json": `{"address":"1.2.3.4","port":8443,"password":"pw-out","obfs_type":"salamander","obfs_password":"top-secret-obfs-out"}`,
+	})
+	if err != nil {
+		t.Fatalf("upsert hy2 outbound: %v", err)
+	}
+	outRow := outRes.(gin.H)["outbound"].(nmmodels.Outbound)
+	if strings.Contains(outRow.SettingsJSON, "top-secret-obfs-out") || strings.Contains(outRow.SettingsJSON, "pw-out") {
+		t.Fatalf("outbound secrets leaked to MCP: %s", outRow.SettingsJSON)
+	}
+	if _, err := callNodemgtTool(nil, allLease, "nodemgt_outbounds", map[string]any{
+		"action":        "upsert",
+		"id":            outRow.ID,
+		"node_uuid":     "node-a",
+		"settings_json": `{"address":"1.2.3.4","port":8443,"password":"********","obfs_type":"salamander","obfs_password":"********"}`,
+	}); err != nil {
+		t.Fatalf("update hy2 outbound with masked secrets: %v", err)
+	}
+	gotOut, err := st.GetOutbound(outRow.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(gotOut.SettingsJSON, `"obfs_password":"top-secret-obfs-out"`) || !strings.Contains(gotOut.SettingsJSON, `"password":"pw-out"`) {
+		t.Fatalf("expected preserved outbound secrets, got %s", gotOut.SettingsJSON)
+	}
+
+	// Invalid obfs_type must be rejected via MCP too.
+	if _, err := callNodemgtTool(nil, allLease, "nodemgt_inbounds", map[string]any{
+		"action":        "upsert",
+		"node_uuid":     "node-a",
+		"core":          nmmodels.CoreSingBox,
+		"name":          "hy2-bad-obfs",
+		"protocol":      "hysteria2",
+		"port":          8444,
+		"settings_json": `{"obfs_type":"invalid","obfs_password":"abc"}`,
+	}); err == nil {
+		t.Fatal("expected invalid obfs_type to be rejected")
+	}
+}

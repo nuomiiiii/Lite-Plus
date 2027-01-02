@@ -37,9 +37,11 @@ type Node struct {
 	ShortID     string
 	SpiderX     string
 	ServiceName string
-	ALPN        string
-	Mode        string
-	Cipher      string
+	ALPN         string
+	Mode         string
+	Cipher       string
+	ObfsType     string
+	ObfsPassword string
 }
 
 func ParseExtraURLs(raw string) []string {
@@ -237,28 +239,40 @@ func assembleWithAddrs(user models.NodeUser, inbounds []models.Inbound, creds []
 				sharePass = inboundcfg.SS2022SharePassword(ssPass, password, in.ID, cipher)
 			}
 		}
+		obfsType, obfsPass := "", ""
+		if strings.EqualFold(in.Protocol, "hysteria2") {
+			rawObfsPass := cfg.ObfsPassword
+			if opened, err := secretcrypt.Open(rawObfsPass); err == nil {
+				rawObfsPass = opened
+			}
+			if t, p, err := inboundcfg.NormalizeHysteria2Obfs(in.Protocol, cfg.ObfsType, rawObfsPass); err == nil && t != "" {
+				obfsType, obfsPass = t, p
+			}
+		}
 		nodes = append(nodes, Node{
-			Name:        shareName(in),
-			Protocol:    in.Protocol,
-			Host:        host,
-			Port:        port,
-			UUID:        uuid,
-			Username:    strings.TrimSpace(user.Username),
-			Password:    sharePass,
-			Security:    security,
-			Type:        transport,
-			Path:        path,
-			HostHeader:  hostHeader,
-			SNI:         sni,
-			Flow:        flow,
-			Fingerprint: fingerprint,
-			PublicKey:   cfg.RealityPublicKey,
-			ShortID:     cfg.RealityShortID,
-			SpiderX:     cfg.SpiderX,
-			ServiceName: serviceName,
-			ALPN:        cfg.ALPN,
-			Mode:        mode,
-			Cipher:      cipher,
+			Name:         shareName(in),
+			Protocol:     in.Protocol,
+			Host:         host,
+			Port:         port,
+			UUID:         uuid,
+			Username:     strings.TrimSpace(user.Username),
+			Password:     sharePass,
+			Security:     security,
+			Type:         transport,
+			Path:         path,
+			HostHeader:   hostHeader,
+			SNI:          sni,
+			Flow:         flow,
+			Fingerprint:  fingerprint,
+			PublicKey:    cfg.RealityPublicKey,
+			ShortID:      cfg.RealityShortID,
+			SpiderX:      cfg.SpiderX,
+			ServiceName:  serviceName,
+			ALPN:         cfg.ALPN,
+			Mode:         mode,
+			Cipher:       cipher,
+			ObfsType:     obfsType,
+			ObfsPassword: obfsPass,
 		})
 	}
 	return nodes
@@ -433,6 +447,9 @@ func clashProxy(n Node) string {
 		fmt.Fprintf(&b, "    password: %s\n", yamlQuote(n.Password))
 	case "trojan", "hysteria2", "anytls":
 		fmt.Fprintf(&b, "    password: %s\n", yamlQuote(n.Password))
+		if kind == "hysteria2" && strings.EqualFold(n.ObfsType, "salamander") && strings.TrimSpace(n.ObfsPassword) != "" {
+			fmt.Fprintf(&b, "    obfs: salamander\n    obfs-password: %s\n", yamlQuote(n.ObfsPassword))
+		}
 	case "tuic":
 		fmt.Fprintf(&b, "    uuid: %s\n    password: %s\n", n.UUID, yamlQuote(n.Password))
 	default:
@@ -599,6 +616,12 @@ func RenderSingBox(nodes []Node, extra []string) (string, error) {
 			}
 		case "trojan", "hysteria2", "anytls":
 			item["password"] = n.Password
+			if kind == "hysteria2" && strings.EqualFold(n.ObfsType, "salamander") && strings.TrimSpace(n.ObfsPassword) != "" {
+				item["obfs"] = map[string]any{
+					"type":     "salamander",
+					"password": n.ObfsPassword,
+				}
+			}
 		case "tuic":
 			if n.UUID != "" {
 				item["uuid"] = n.UUID
@@ -804,6 +827,10 @@ func RenderV2RayBase64(nodes []Node, extra []string) string {
 		}
 		if n.Mode != "" {
 			q.Set("mode", n.Mode)
+		}
+		if scheme == "hysteria2" && strings.EqualFold(n.ObfsType, "salamander") && strings.TrimSpace(n.ObfsPassword) != "" {
+			q.Set("obfs", "salamander")
+			q.Set("obfs-password", n.ObfsPassword)
 		}
 		u.RawQuery = q.Encode()
 		u.Fragment = n.Name

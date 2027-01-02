@@ -734,3 +734,55 @@ func TestForwardChainHysteria2ToHysteria2OmitsUTLSAndInheritsCertSNIAndALPN(t *t
 	require.Equal(t, "h3", settingsString(outs[0].SettingsJSON, "alpn"))
 	require.Equal(t, "", settingsString(outs[0].SettingsJSON, "fingerprint"))
 }
+
+func TestForwardChainHysteria2PropagatesSalamanderObfs(t *testing.T) {
+	st := testDB(t)
+	landing := &models.Inbound{
+		NodeUUID:     "land-hy2",
+		Core:         models.CoreSingBox,
+		Name:         "Landing-HY2-Obfs",
+		Protocol:     "hysteria2",
+		Listen:       "0.0.0.0",
+		Port:         8443,
+		SettingsJSON: `{"share_strategy":"other","public_host":"203.0.113.89","transport":"quic","security":"tls","sni":"land.example.com","obfs_type":"salamander","obfs_password":"chain-obfs-v1"}`,
+		Enabled:      true,
+	}
+	source := &models.Inbound{
+		NodeUUID:     "src-hy2",
+		Core:         models.CoreSingBox,
+		Name:         "Source-HY2-Obfs",
+		Protocol:     "hysteria2",
+		Listen:       "0.0.0.0",
+		Port:         9443,
+		SettingsJSON: `{"transport":"quic","security":"tls","sni":"src.example.com"}`,
+		Enabled:      true,
+	}
+	require.NoError(t, st.UpsertInbound(landing))
+	require.NoError(t, st.UpsertInbound(source))
+
+	_, _, err := st.UpsertChain(ChainUpsert{
+		Name:              "HY2 Salamander Relay",
+		LandingInboundIDs: []string{landing.ID},
+		SourceInboundIDs:  []string{source.ID},
+	})
+	require.NoError(t, err)
+
+	outs, err := st.ListOutbounds("src-hy2")
+	require.NoError(t, err)
+	require.Len(t, outs, 1)
+	require.Equal(t, "salamander", settingsString(outs[0].SettingsJSON, "obfs_type"))
+	require.Equal(t, "chain-obfs-v1", settingsString(outs[0].SettingsJSON, "obfs_password"))
+
+	// Updating landing obfs password and syncing chain updates the managed outbound.
+	landing.SettingsJSON = `{"share_strategy":"other","public_host":"203.0.113.89","transport":"quic","security":"tls","sni":"land.example.com","obfs_type":"salamander","obfs_password":"chain-obfs-v2"}`
+	require.NoError(t, st.UpsertInbound(landing))
+	nodes, err := st.SyncChainsForLanding(landing.ID)
+	require.NoError(t, err)
+	require.Contains(t, nodes, "src-hy2")
+
+	outs, err = st.ListOutbounds("src-hy2")
+	require.NoError(t, err)
+	require.Len(t, outs, 1)
+	require.Equal(t, "salamander", settingsString(outs[0].SettingsJSON, "obfs_type"))
+	require.Equal(t, "chain-obfs-v2", settingsString(outs[0].SettingsJSON, "obfs_password"))
+}
